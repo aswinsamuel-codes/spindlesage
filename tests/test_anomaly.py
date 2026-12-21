@@ -187,6 +187,19 @@ def test_experiment_b_end_to_end():
         assert 0.0 <= run["metrics"]["detection_recall"] <= 1.0
 
 
+def test_contextual_speed_is_optional_and_finds_drift():
+    assert ExperimentBConfig().feature_sets == ("raw", "contextual")
+    config = ExperimentBConfig(
+        **{**SMALL, "test_days": 2.0, "faults_per_machine": 6},
+        detectors=("threshold",),
+        feature_sets=("contextual", "contextual_speed"),
+    )
+    summary = run_experiment_b(config)["summary"]
+    recall = {k: s["recall_by_fault_type"]["speed_drift"]["mean"] for k, s in summary.items()}
+    assert recall["threshold/contextual_speed"] == 1.0
+    assert recall["threshold/contextual"] < 1.0
+
+
 def test_experiment_b_cli(tmp_path, capsys):
     out = tmp_path / "b"
     code = exp_b_main(

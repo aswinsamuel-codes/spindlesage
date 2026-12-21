@@ -51,7 +51,8 @@ def guard_topic(topic: str) -> None:
 
 
 def encode_reading(reading: CncTelemetryReading) -> bytes:
-    return reading.model_dump_json().encode("utf-8")
+    # A v0.1 receiver rejects fields it does not know, so an unset commanded speed is left out.
+    return reading.model_dump_json(exclude_none=True).encode("utf-8")
 
 
 def decode_reading(topic: str, payload: bytes) -> CncTelemetryReading:

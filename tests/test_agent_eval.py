@@ -59,6 +59,18 @@ def test_runs_record_scoring_details(results):
     assert "synthetic" in render_summary_markdown(results).lower()
 
 
+@pytest.mark.parametrize("commanded_speed", [False, True])
+def test_commanded_speed_is_off_by_default(commanded_speed):
+    assert ExperimentCConfig().commanded_speed is False
+    config = ExperimentCConfig(
+        scenarios=("speed_drift",), seeds=(0,), stages=("early",), modes=("full",),
+        ai4i_path=None, commanded_speed=commanded_speed,
+    )  # fmt: skip
+    results = run_experiment_c(config)
+    (run,) = [r for r in results["runs"] if r["expected"] == "speed_drift"]
+    assert run["correct"] is commanded_speed
+
+
 def test_cli_writes_results(tmp_path, capsys):
     code = exp_c_main(
         ["--output", str(tmp_path), "--scenarios", "healthy", "--seeds", "0",

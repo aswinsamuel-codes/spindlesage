@@ -76,6 +76,7 @@ def live_stream(
                     timestamp=stamp,
                     product_type=row["product_type"],
                     **{s: float(row[s]) for s in SENSOR_FIELDS},
+                    commanded_speed_rpm=float(row["commanded_speed_rpm"]),
                 )
                 for row in frame.to_dict("records")
             ]

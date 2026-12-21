@@ -8,7 +8,8 @@ Model of one machine, sampled at a fixed interval:
 
 * Ambient air temperature: daily cycle plus a slow AR(1) drift.
 * Jobs of 20-90 minutes, each with a spindle speed set point and a cutting
-  power level; torque follows from power / angular velocity.
+  power level; torque follows from power / angular velocity. The set point is
+  reported as commanded_speed_rpm.
 * Process temperature: ambient + ~10 K, rising slightly with cutting power.
 * Tool wear: minutes of cutting since the last tool change; the tool is
   replaced at 180-220 minutes.
@@ -235,6 +236,7 @@ def _simulate_machine(
             "machine_id": machine_id,
             "product_type": _PRODUCT_CYCLE[index % len(_PRODUCT_CYCLE)],
             **{name: np.round(signals[name], 3) for name in SENSOR_FIELDS},
+            "commanded_speed_rpm": np.round(speed_set, 3),
             "is_anomaly": is_anomaly,
             "fault_type": fault_type,
         }

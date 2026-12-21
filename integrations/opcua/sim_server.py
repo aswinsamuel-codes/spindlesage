@@ -16,7 +16,13 @@ from datetime import UTC, datetime
 
 from asyncua import Server, ua
 
-from integrations.opcua.nodes import DEFAULT_ENDPOINT, NAMESPACE_URI, ROOT_FOLDER, VARIABLE_MAP
+from integrations.opcua.nodes import (
+    DEFAULT_ENDPOINT,
+    NAMESPACE_URI,
+    OPTIONAL_VARIABLES,
+    ROOT_FOLDER,
+    VARIABLE_MAP,
+)
 from integrations.simulator.live import scenario_frames
 
 log = logging.getLogger(__name__)
@@ -27,6 +33,7 @@ _INITIAL = {
     "SpindleSpeed": 0.0,
     "Torque": 0.0,
     "ToolWear": 0.0,
+    "CommandedSpeed": 0.0,
     "ProductType": "",
     "SampleTime": datetime(2000, 1, 1, tzinfo=UTC),
 }
@@ -68,16 +75,17 @@ class SimulatedCellServer:
 
     async def _publish_frame(self, frame) -> None:
         stamp = datetime.now(UTC)
+        fields = VARIABLE_MAP | OPTIONAL_VARIABLES
         for row in frame.to_dict("records"):
-            nodes = self._variables[row["machine_id"]]
-            for name, field in VARIABLE_MAP.items():
+            for name, node in self._variables[row["machine_id"]].items():
+                field = fields[name]
                 if name == "SampleTime":
                     value = stamp
                 elif name == "ProductType":
                     value = str(row[field])
                 else:
                     value = float(row[field])
-                await nodes[name].write_value(value)
+                await node.write_value(value)
         self.samples_served += 1
 
     async def run(self, stop: asyncio.Event | None = None) -> None:

@@ -1,5 +1,6 @@
 import json
 import re
+from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -39,6 +40,7 @@ class TestRegistry:
         registry = MachineRegistry.from_json()
         assert registry.machine_ids() == ["cnc-sim-01", "cnc-sim-02", "cnc-sim-03"]
         assert registry.data_nature == "synthetic"
+        assert registry.get("cnc-sim-01").command_includes_override is True
         history = registry.history("cnc-sim-01")
         assert [r.date for r in history] == sorted((r.date for r in history), reverse=True)
         assert len(registry.history("cnc-sim-01", limit=1)) == 1
@@ -399,6 +401,82 @@ class _StubEngine:
         if self.error:
             raise self.error
         return self.rec
+
+
+def test_failed_claude_call_does_not_keep_the_last_usage(contexts):
+    import anthropic
+    import httpx2
+
+    bundle = gather_evidence(DEMO_MACHINE, contexts["healthy"], "full")
+    client, messages = _fake_client(GOOD_PAYLOAD)
+    engine = ClaudeEngine(client=client)
+    engine.recommend(bundle)
+    assert engine.last_usage is not None
+
+    def fail(**_kwargs):
+        raise anthropic.APIConnectionError(request=httpx2.Request("POST", "http://127.0.0.1"))
+
+    messages.create = fail
+    with pytest.raises(EngineError):
+        engine.recommend(bundle)
+    assert engine.last_usage is None
+
+
+class TestSpeedDrift:
+    def _context(self, contexts, **changes):
+        # A drifting spindle, cut off 20 minutes into the fault, away from a job change.
+        base = contexts["speed_drift"]
+        cutoff = base.readings["timestamp"].max() - timedelta(minutes=70)
+        return replace(
+            base, readings=base.readings[base.readings["timestamp"] <= cutoff], **changes
+        )
+
+    def test_drift_becomes_an_inspection_at_the_next_stop(self, contexts):
+        bundle = gather_evidence(DEMO_MACHINE, self._context(contexts), "full")
+        speed = bundle.get("ANO-1").content["speed"]
+        assert speed["status"] == "drift" and speed["alarm"]
+        rec = RuleBasedEngine().recommend(bundle)
+        _assert_plain(rec)
+        assert check_recommendation(rec, bundle).passed
+        assert rec.risk_level == "medium"
+        (action,) = rec.actions
+        assert (action.action_type, action.urgency) == ("inspect", "next_stop")
+        assert "ANO-1" in action.evidence_ids
+        cited = {bundle.get(i).content.get("chunk_id", "").split("#")[0]
+                 for i in action.evidence_ids}  # fmt: skip
+        assert "spindle-speed-control" in cited
+        assert "below the commanded" in rec.summary
+        assert "maintenance lead must approve" in rec.summary
+
+    def test_other_machine_has_no_alarm(self, contexts):
+        bundle = gather_evidence("cnc-sim-02", self._context(contexts), "full")
+        assert bundle.get("ANO-1").content["alarm"] is False
+
+    def test_missing_command_or_flag_only_adds_an_uncertainty(self, contexts):
+        context = self._context(contexts)
+        no_command = replace(context, readings=context.readings.drop(columns="commanded_speed_rpm"))
+        machine = context.registry.get(DEMO_MACHINE)
+        silent = machine.model_copy(update={"command_includes_override": None})
+        no_flag = replace(context, registry=MachineRegistry([silent], []))
+        for c in (no_command, no_flag):
+            bundle = gather_evidence(DEMO_MACHINE, c, "full")
+            assert bundle.get("ANO-1").content["speed"]["status"] == "not_assessed"
+            rec = RuleBasedEngine().recommend(bundle)
+            _assert_plain(rec)
+            assert [a.action_type for a in rec.actions] == ["continue_monitoring"]
+            assert any(u.startswith("Speed drift not assessed: ") for u in rec.uncertainties)
+        latest = gather_evidence(DEMO_MACHINE, no_command, "full").get("TEL-1").content
+        assert latest["commanded_speed_rpm"] is None
+
+    def test_speed_alarm_does_not_repeat_the_detector_inspection(self):
+        bundle = _bundle(top=[("rotational_speed_rpm", 1.5, "below")])
+        bundle.get("ANO-1").content["speed"] = {
+            "status": "not_reached", "alarm": True, "deviation_percent": -25.0,
+            "reason": "measured spindle speed is 25.0% below the commanded 2000 rpm",
+        }  # fmt: skip
+        rec = RuleBasedEngine().recommend(bundle)
+        assert [a.action_type for a in rec.actions] == ["inspect"]
+        assert not rec.uncertainties
 
 
 class TestOperationsAgent:

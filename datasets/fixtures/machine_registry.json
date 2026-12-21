@@ -9,7 +9,8 @@
       "product_type": "L",
       "commissioned": "2023-03-14",
       "spindle_max_rpm": 12000,
-      "location": "Cell A, station 1"
+      "location": "Cell A, station 1",
+      "command_includes_override": true
     },
     {
       "machine_id": "cnc-sim-02",
@@ -18,7 +19,8 @@
       "product_type": "M",
       "commissioned": "2023-03-14",
       "spindle_max_rpm": 12000,
-      "location": "Cell A, station 2"
+      "location": "Cell A, station 2",
+      "command_includes_override": true
     },
     {
       "machine_id": "cnc-sim-03",
@@ -27,7 +29,8 @@
       "product_type": "H",
       "commissioned": "2024-09-02",
       "spindle_max_rpm": 15000,
-      "location": "Cell A, station 3"
+      "location": "Cell A, station 3",
+      "command_includes_override": true
     }
   ],
   "maintenance_history": [

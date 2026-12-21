@@ -206,7 +206,7 @@ class RuleBasedEngine:
                 )
         elif not anomaly.content.get("available", True):
             uncertainties.append("The anomaly monitor was not available.")
-        elif anomaly.content["alarm"]:
+        elif anomaly.content.get("detector_alarm", anomaly.content["alarm"]):
             sustained = anomaly.content["consecutive_exceedances"] >= 10
             handled: set[str] = set()
             problems += _anomaly_problems(anomaly.content["top_features"])
@@ -242,13 +242,34 @@ class RuleBasedEngine:
                         evidence_ids=["ANO-1"],
                     )
                 )
-        else:
+        elif not anomaly.content["alarm"]:
             findings.append(
                 Finding(
                     statement="The anomaly monitor shows no active alarm.",
                     evidence_ids=["ANO-1"],
                 )
             )
+
+        speed = anomaly.content.get("speed") if anomaly is not None else None
+        if speed and speed["alarm"]:
+            risk = _raise(risk, "medium")
+            problems.append(speed["reason"])
+            steps.append("inspect the spindle drive, belt and encoder")
+            findings.append(
+                Finding(statement=_sentence(speed["reason"]), evidence_ids=["ANO-1"]),
+            )
+            docs = _docs_matching(bundle, "spindle-speed-control")
+            actions.append(
+                ProposedAction(
+                    action_type="inspect",
+                    description="Inspect the spindle drive, belt and encoder (spindle speed "
+                    "procedure); apply lockout before any inspection.",
+                    urgency="next_stop",
+                    evidence_ids=["ANO-1", *docs, *safety_docs],
+                )
+            )
+        elif speed and speed["status"] in ("not_assessed", "settling"):
+            uncertainties.append(f"Speed drift not assessed: {speed['reason']}.")
 
         prediction = bundle.get("PRED-1")
         if prediction is not None and prediction.content.get("available", True):
@@ -380,11 +401,16 @@ class RuleBasedEngine:
                 )
             )
         elif category == "speed":
+            speed = bundle.get("ANO-1").content.get("speed")
+            if speed and speed["alarm"]:
+                return  # the speed-drift check proposes the inspection
             docs = _docs_matching(bundle, "spindle-speed-control")
             steps.append("confirm the commanded spindle speed")
             uncertainties.append(
-                "Commanded spindle speed is not in the telemetry, so a speed drift cannot be "
-                "separated from a job change."
+                "The spindle follows its commanded speed, so this may be a job change."
+                if speed and speed["status"] == "ok"
+                else "Speed was not compared with the commanded speed, so a speed drift cannot "
+                "be separated from a job change."
             )
             actions.append(
                 ProposedAction(
@@ -496,6 +522,7 @@ class ClaudeEngine:
     def recommend(self, bundle: EvidenceBundle) -> Recommendation:
         import anthropic
 
+        self.last_usage = None  # a failed call must not report the previous call's tokens
         prompt = (
             f"Evidence bundle:\n\n{bundle.render()}\n\nReturn the recommendation for this machine."
         )

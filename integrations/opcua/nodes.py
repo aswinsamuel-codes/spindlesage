@@ -8,6 +8,7 @@
           SpindleSpeed        Double, rpm
           Torque              Double, Nm
           ToolWear            Double, min
+          CommandedSpeed      Double, rpm (optional; read only, like all of them)
           ProductType         String, L/M/H
           SampleTime          DateTime (UTC) of the current values
 
@@ -31,3 +32,6 @@ VARIABLE_MAP: dict[str, str] = {
     "ProductType": "product_type",
     "SampleTime": "timestamp",
 }
+
+# Read when the server has them; a machine without them is still collected.
+OPTIONAL_VARIABLES: dict[str, str] = {"CommandedSpeed": "commanded_speed_rpm"}

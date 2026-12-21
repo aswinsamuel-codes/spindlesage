@@ -10,6 +10,9 @@ Protocol, repeated for each seed (all data is SYNTHETIC, from the simulator):
 The three periods follow each other in time and use different random
 streams, so the detectors never see test data while fitting or calibrating.
 Every detector uses the same features, calibration rule and alarm persistence.
+
+The optional feature set "contextual_speed" uses the contextual features and
+also alarms when the speed-drift check does. It is not in the default run.
 """
 
 from __future__ import annotations
@@ -28,12 +31,15 @@ from intelligence.anomaly.detectors import (
     make_detector,
 )
 from intelligence.anomaly.features import ANOMALY_FEATURE_SETS, build_anomaly_features
+from intelligence.anomaly.speed import speed_alarms
 from intelligence.evaluation.anomaly import evaluate_alarms
 from intelligence.evaluation.classification import mean_std
 from intelligence.evaluation.provenance import environment, utc_now_iso, write_run
 
 log = logging.getLogger(__name__)
 
+SPEED_FEATURE_SET = "contextual_speed"
+EXPERIMENT_FEATURE_SETS: tuple[str, ...] = (*ANOMALY_FEATURE_SETS, SPEED_FEATURE_SET)
 SIM_START = datetime(2026, 1, 5, tzinfo=UTC)
 SUMMARY_METRICS: tuple[str, ...] = (
     "detection_precision",
@@ -62,8 +68,10 @@ class ExperimentBConfig:
     def __post_init__(self) -> None:
         if not self.detectors or set(self.detectors) - set(DETECTOR_NAMES):
             raise ValueError(f"detectors must be a non-empty subset of {DETECTOR_NAMES}")
-        if not self.feature_sets or set(self.feature_sets) - set(ANOMALY_FEATURE_SETS):
-            raise ValueError(f"feature_sets must be a non-empty subset of {ANOMALY_FEATURE_SETS}")
+        if not self.feature_sets or set(self.feature_sets) - set(EXPERIMENT_FEATURE_SETS):
+            raise ValueError(
+                f"feature_sets must be a non-empty subset of {EXPERIMENT_FEATURE_SETS}"
+            )
         if not self.seeds:
             raise ValueError("at least one seed is required")
         if min(self.train_days, self.calibration_days, self.test_days) <= 0:
@@ -111,9 +119,11 @@ def run_experiment_b(config: ExperimentBConfig) -> dict:
         )
 
         for feature_set in config.feature_sets:
-            X_train = build_anomaly_features(train, feature_set, config.window)
-            X_calib = build_anomaly_features(calib, feature_set, config.window)
-            X_test = build_anomaly_features(test, feature_set, config.window)
+            with_speed = feature_set == SPEED_FEATURE_SET
+            base = "contextual" if with_speed else feature_set
+            X_train = build_anomaly_features(train, base, config.window)
+            X_calib = build_anomaly_features(calib, base, config.window)
+            X_test = build_anomaly_features(test, base, config.window)
 
             for name in config.detectors:
                 detector = make_detector(name, seed=seed, n_jobs=config.n_jobs)
@@ -131,6 +141,8 @@ def run_experiment_b(config: ExperimentBConfig) -> dict:
                 alarm = apply_alarm_policy(
                     scores, test["machine_id"].to_numpy(), threshold, config.persistence
                 )
+                if with_speed:
+                    alarm |= speed_alarms(test)
                 metrics = evaluate_alarms(test, alarm, events, interval, grace)
                 runs.append(
                     {
@@ -260,6 +272,7 @@ def write_results(results: dict, output_dir: Path) -> Path:
 
 
 __all__ = [
+    "EXPERIMENT_FEATURE_SETS",
     "ExperimentBConfig",
     "render_summary_markdown",
     "run_experiment_b",

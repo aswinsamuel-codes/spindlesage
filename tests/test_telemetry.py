@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -11,6 +11,7 @@ from core.ingestion.validation import (
     validate_frame,
     validate_reading,
 )
+from core.telemetry.buffer import TelemetryBuffer
 from core.telemetry.schema import SENSOR_FIELDS, CncTelemetryReading
 
 
@@ -30,6 +31,8 @@ class TestSchema:
             ("torque_nm", -1.0),
             ("rotational_speed_rpm", float("nan")),
             ("tool_wear_min", float("inf")),
+            ("commanded_speed_rpm", -1.0),
+            ("commanded_speed_rpm", float("inf")),
             ("product_type", "X"),
             ("machine_id", ""),
         ],
@@ -45,6 +48,47 @@ class TestSchema:
     def test_rejects_unknown_fields(self, reading):
         with pytest.raises(ValidationError):
             CncTelemetryReading(**reading.model_dump(), spindle_vibration=1.0)
+
+    def test_commanded_speed_is_optional_and_not_a_sensor(self, reading):
+        assert reading.commanded_speed_rpm is None
+        assert _with(reading, commanded_speed_rpm=1500.0).commanded_speed_rpm == 1500.0
+        assert "commanded_speed_rpm" not in SENSOR_FIELDS
+
+
+class TestBuffer:
+    def test_commanded_speed_survives_frame_and_load_frame(self, reading):
+        buffer = TelemetryBuffer()
+        later = reading.timestamp + timedelta(seconds=30)
+        buffer.add(reading)
+        buffer.add(_with(reading, timestamp=later, commanded_speed_rpm=1500.0))
+        frame = buffer.frame(reading.machine_id)
+        assert frame["commanded_speed_rpm"].isna().tolist() == [True, False]
+
+        copy = TelemetryBuffer()
+        assert copy.load_frame(frame) == 2
+        assert [r.commanded_speed_rpm for r in copy.latest(reading.machine_id)] == [None, 1500.0]
+        old = TelemetryBuffer()
+        assert old.load_frame(frame.drop(columns="commanded_speed_rpm")) == 2
+
+    def test_data_nature(self, reading):
+        buffer = TelemetryBuffer()
+        assert buffer.data_nature() == buffer.data_nature("cnc-sim-01") == "none"
+        frame = pd.DataFrame([reading.model_dump()])
+        buffer.load_frame(frame)
+        buffer.load_frame(frame.assign(machine_id="cnc-sim-02"))
+        assert buffer.data_nature() == buffer.data_nature("cnc-sim-01") == "synthetic"
+
+        # A rejected reading (same timestamp) changes nothing.
+        assert not buffer.add(reading).accepted
+        assert not buffer.add(
+            _with(reading, machine_id="new", timestamp=datetime(2099, 1, 1, tzinfo=UTC))
+        ).accepted
+        assert buffer.data_nature() == "synthetic"
+        assert buffer.data_nature("new") == "none"
+
+        buffer.add(_with(reading, timestamp=reading.timestamp + timedelta(seconds=30)))
+        assert buffer.data_nature("cnc-sim-01") == buffer.data_nature() == "unverified"
+        assert buffer.data_nature("cnc-sim-02") == "synthetic"
 
 
 class TestValidateReading:

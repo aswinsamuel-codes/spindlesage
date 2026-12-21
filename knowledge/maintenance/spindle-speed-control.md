@@ -10,7 +10,7 @@ A spindle that cannot hold its commanded speed shows a slow downward drift in me
 
 ## Detection limits
 
-The current SpindleSage telemetry does not include the commanded spindle speed. Without it, a slow speed drift looks very similar to the start of a new job at a lower speed, so it is hard to detect reliably from measured speed alone. Treat any conclusion about speed drift as uncertain unless the commanded speed or job schedule confirms it.
+SpindleSage compares measured speed with the commanded spindle speed when the machine reports it and the machine record says it includes the operator's speed override. The limits are starting values tried only on simulated data. Without a commanded speed, a slow speed drift looks very similar to the start of a new job at a lower speed, so treat any conclusion about speed drift as uncertain unless the job schedule confirms it.
 
 ## Likely causes
 

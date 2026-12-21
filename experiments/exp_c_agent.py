@@ -38,6 +38,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seeds", nargs="+", type=int, default=list(defaults.seeds))
     parser.add_argument("--stages", nargs="+", default=list(STAGES), choices=list(STAGES))
     parser.add_argument("--no-risk-model", action="store_true")
+    parser.add_argument(
+        "--commanded-speed",
+        action="store_true",
+        help="keep the commanded spindle speed in the telemetry (not in the published runs)",
+    )
     parser.add_argument("--claude-effort", default="high", choices=("low", "medium", "high"))
     parser.add_argument("--yes", action="store_true", help="skip the paid-run confirmation")
     args = parser.parse_args(argv)
@@ -50,6 +55,7 @@ def main(argv: list[str] | None = None) -> int:
         stages=tuple(args.stages),
         ai4i_path=None if args.no_risk_model else defaults.ai4i_path,
         claude_effort=args.claude_effort,
+        commanded_speed=args.commanded_speed,
     )
     if "claude" in config.engines and not args.yes:
         calls = config.case_count() * len(config.modes)

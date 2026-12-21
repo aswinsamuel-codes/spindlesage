@@ -23,8 +23,13 @@ from datetime import UTC
 from asyncua import Client
 from pydantic import ValidationError
 
-from core.telemetry.schema import CncTelemetryReading
-from integrations.opcua.nodes import NAMESPACE_URI, ROOT_FOLDER, VARIABLE_MAP
+from core.telemetry.schema import CncTelemetryReading, float_or_none
+from integrations.opcua.nodes import (
+    NAMESPACE_URI,
+    OPTIONAL_VARIABLES,
+    ROOT_FOLDER,
+    VARIABLE_MAP,
+)
 
 log = logging.getLogger(__name__)
 
@@ -65,7 +70,7 @@ class OpcUaCollector:
             variables = {}
             for child in await machine.get_children():
                 name = (await child.read_browse_name()).Name
-                if name in VARIABLE_MAP:
+                if name in VARIABLE_MAP or name in OPTIONAL_VARIABLES:
                     variables[name] = child
             missing = set(VARIABLE_MAP) - set(variables)
             if missing:
@@ -79,11 +84,10 @@ class OpcUaCollector:
     async def poll_once(self, client: Client, machines: dict[str, dict[str, object]]) -> int:
         """Read every machine once and forward new samples. Returns readings forwarded."""
         self.stats.polls += 1
-        names = list(VARIABLE_MAP)
         forwarded = 0
         for machine_id, variables in machines.items():
-            values = await client.read_values([variables[n] for n in names])
-            sample = dict(zip(names, values, strict=True))
+            values = await client.read_values(list(variables.values()))
+            sample = dict(zip(variables, values, strict=True))
             stamp = sample["SampleTime"]
             if self._last_sample.get(machine_id) == stamp:
                 self.stats.unchanged += 1
@@ -95,7 +99,8 @@ class OpcUaCollector:
                 reading = CncTelemetryReading(
                     machine_id=machine_id,
                     timestamp=stamp,
-                    **{VARIABLE_MAP[n]: sample[n] for n in names if n != "SampleTime"},
+                    **{VARIABLE_MAP[n]: sample[n] for n in VARIABLE_MAP if n != "SampleTime"},
+                    **{f: float_or_none(sample.get(n)) for n, f in OPTIONAL_VARIABLES.items()},
                 )
             except ValidationError as exc:
                 self.stats.invalid += 1

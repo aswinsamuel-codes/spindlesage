@@ -29,6 +29,9 @@ class Machine(BaseModel):
     commissioned: date
     spindle_max_rpm: int
     location: str
+    # Whether the commanded speed already includes the operator's speed override.
+    # None = nobody has said; the speed-drift check then does not run.
+    command_includes_override: bool | None = None
 
 
 class MaintenanceRecord(BaseModel):

@@ -3,7 +3,8 @@
 Uses the threshold detector on contextual features: in Experiment B it had
 the best recall, precision and detection delay on the simulated cell (see
 research/experiment-log.md), and its alarms can be explained feature by
-feature.
+feature. The speed-drift check (speed.py) runs beside it, and either one can
+raise the alarm.
 """
 
 from __future__ import annotations
@@ -18,12 +19,14 @@ from intelligence.anomaly.detectors import (
     calibrate_threshold,
 )
 from intelligence.anomaly.features import build_anomaly_features
+from intelligence.anomaly.speed import SpeedAssessment, assess_speed
 
 
 @dataclass(frozen=True)
 class AnomalyAssessment:
     machine_id: str
-    alarm: bool
+    detector_alarm: bool
+    speed: SpeedAssessment
     score: float
     threshold: float
     consecutive_exceedances: int
@@ -31,10 +34,17 @@ class AnomalyAssessment:
     top_features: tuple[tuple[str, float, str], ...]
     samples: int
 
+    @property
+    def alarm(self) -> bool:
+        return self.detector_alarm or self.speed.alarm
+
     def to_dict(self) -> dict:
         return {
             "machine_id": self.machine_id,
             "alarm": self.alarm,
+            # Which of the two raised it; top_features explains only the detector.
+            "detector_alarm": self.detector_alarm,
+            "speed": self.speed.to_dict(),
             "score": round(self.score, 4),
             "threshold": round(self.threshold, 4),
             "consecutive_exceedances": self.consecutive_exceedances,
@@ -73,8 +83,17 @@ class AnomalyMonitor:
         )
         return self
 
-    def assess(self, recent: pd.DataFrame, top_k: int = 3) -> AnomalyAssessment:
-        """Assess the latest sample of one machine, given its recent history."""
+    def assess(
+        self,
+        recent: pd.DataFrame,
+        top_k: int = 3,
+        command_includes_override: bool | None = None,
+    ) -> AnomalyAssessment:
+        """Assess the latest sample of one machine, given its recent history.
+
+        command_includes_override comes from the machine record; unless it is
+        True, the speed check reports "not_assessed".
+        """
         machines = recent["machine_id"].unique()
         if len(machines) != 1:
             raise ValueError("assess() expects readings from exactly one machine")
@@ -102,7 +121,8 @@ class AnomalyMonitor:
         )
         return AnomalyAssessment(
             machine_id=str(machines[0]),
-            alarm=bool(alarm[-1]),
+            detector_alarm=bool(alarm[-1]),
+            speed=assess_speed(ordered, command_includes_override),
             score=float(scores[-1]),
             threshold=float(self.threshold_),
             consecutive_exceedances=consecutive,

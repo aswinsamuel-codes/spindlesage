@@ -105,6 +105,7 @@ def test_live_stream_restamps_and_paces():
     assert all(later > earlier for earlier, later in zip(stamps, stamps[1:], strict=False))
     first = frames[0].set_index("machine_id")
     assert batches[0][0].torque_nm == pytest.approx(first.loc["cnc-sim-01", "torque_nm"])
+    assert batches[0][0].commanded_speed_rpm == first.loc["cnc-sim-01", "commanded_speed_rpm"]
 
 
 def test_live_stream_rejects_bad_speed():
@@ -128,6 +129,10 @@ class TestCodec:
         r = reading()
         topic = telemetry_topic("lab", r.machine_id)
         assert decode_reading(topic, encode_reading(r)) == r
+        # A v0.1 receiver rejects unknown fields, so an unset speed is not sent.
+        assert "commanded_speed_rpm" not in json.loads(encode_reading(r))
+        with_command = reading(commanded_speed_rpm=1500.0)
+        assert decode_reading(topic, encode_reading(with_command)) == with_command
 
     @pytest.mark.parametrize(
         "payload, message",
@@ -348,13 +353,17 @@ def test_mqtt_end_to_end_into_api(api, broker_port):
 # -- real OPC UA server ------------------------------------------------------------
 
 
-def test_opcua_end_to_end_and_read_only(api):
+@pytest.mark.parametrize("has_command", [True, False])
+def test_opcua_end_to_end_and_read_only(api, monkeypatch, has_command):
     from asyncua import Client, ua
 
+    from integrations.opcua import sim_server
     from integrations.opcua.collector import OpcUaCollector
     from integrations.opcua.nodes import NAMESPACE_URI
     from integrations.opcua.sim_server import SimulatedCellServer
 
+    if not has_command:  # an older server, without the optional node
+        monkeypatch.delitem(sim_server._INITIAL, "CommandedSpeed")
     logging.getLogger("asyncua").setLevel(logging.ERROR)
     client, services = api
     before = services.buffer.count("cnc-sim-01")
@@ -376,10 +385,15 @@ def test_opcua_end_to_end_and_read_only(api):
             torque = await probe.nodes.objects.get_child(
                 [f"{idx}:SpindleSage", f"{idx}:cnc-sim-01", f"{idx}:Torque"]
             )
-            try:
-                await torque.write_value(ua.Variant(99.0, ua.VariantType.Double))
-            except ua.UaStatusCodeError as exc:
-                write_error["code"] = type(exc).__name__
+            nodes = {"Torque": torque}
+            if has_command:
+                machine = await torque.get_parent()
+                nodes["CommandedSpeed"] = await machine.get_child(f"{idx}:CommandedSpeed")
+            for name, node in nodes.items():
+                try:
+                    await node.write_value(ua.Variant(99.0, ua.VariantType.Double))
+                except ua.UaStatusCodeError as exc:
+                    write_error[name] = type(exc).__name__
         stop.set()
         await server_task
         return collector
@@ -393,7 +407,9 @@ def test_opcua_end_to_end_and_read_only(api):
     assert services.buffer.count("cnc-sim-01") > before
     latest = services.buffer.latest("cnc-sim-01", 1)[0]
     assert latest.timestamp > datetime.now(UTC) - timedelta(minutes=1)
-    assert write_error.get("code") == "BadUserAccessDenied"
+    assert (latest.commanded_speed_rpm is not None) == has_command
+    refused = ["Torque", "CommandedSpeed"] if has_command else ["Torque"]
+    assert write_error == dict.fromkeys(refused, "BadUserAccessDenied")
 
 
 # -- read-only guarantees in source ---------------------------------------------------

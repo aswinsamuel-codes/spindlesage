@@ -4,6 +4,9 @@ Examples:
     # Quick check on a laptop
     uv run python -m experiments.exp_b_anomaly --seeds 0
 
+    # Add the speed-drift check (not part of the published default run)
+    uv run python -m experiments.exp_b_anomaly --feature-sets contextual contextual_speed
+
     # Full run on a cluster node
     uv run python -m experiments.exp_b_anomaly --n-jobs -1
 """
@@ -16,6 +19,7 @@ from pathlib import Path
 
 from intelligence.anomaly.detectors import DETECTOR_NAMES
 from intelligence.anomaly.experiment import (
+    EXPERIMENT_FEATURE_SETS,
     ExperimentBConfig,
     render_summary_markdown,
     run_experiment_b,
@@ -37,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
         "--feature-sets",
         nargs="+",
         default=list(ANOMALY_FEATURE_SETS),
-        choices=ANOMALY_FEATURE_SETS,
+        choices=EXPERIMENT_FEATURE_SETS,
     )
     parser.add_argument("--seeds", nargs="+", type=int, default=list(defaults.seeds))
     parser.add_argument("--machines", type=int, default=defaults.n_machines)

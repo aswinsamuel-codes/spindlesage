@@ -21,7 +21,7 @@ import pandas as pd
 
 from core.ingestion.validation import validate_reading
 from core.machine_registry.registry import MachineRegistry
-from core.telemetry.schema import SENSOR_FIELDS, CncTelemetryReading
+from core.telemetry.schema import SENSOR_FIELDS, CncTelemetryReading, float_or_none
 from intelligence.agent.evidence import Evidence, EvidenceBundle
 from intelligence.anomaly.features import ROLLING_SUFFIX
 from intelligence.anomaly.monitor import AnomalyMonitor
@@ -43,6 +43,7 @@ _FEATURE_TOPICS: dict[str, str] = {
     "rotational_speed_rpm": "spindle speed deviation drift drive belt encoder",
     "tool_wear_min": "tool wear limit replacement",
 }
+_SPEED_TOPIC = _FEATURE_TOPICS["rotational_speed_rpm"]
 _SENSOR_FAULT_TOPIC = "frozen sensor flatline data fault"
 _TOOL_WEAR_TOPIC = "tool wear limit replacement"
 _SAFETY_TOPIC = "lockout inspection human approval triage"
@@ -99,6 +100,7 @@ def _telemetry_evidence(recent: pd.DataFrame) -> list[Evidence]:
                 "timestamp": latest["timestamp"].isoformat(),
                 "product_type": latest["product_type"],
                 **{sensor: _round(latest[sensor]) for sensor in SENSOR_FIELDS},
+                "commanded_speed_rpm": float_or_none(latest.get("commanded_speed_rpm")),
                 **derived_last,
             },
             "telemetry stream",
@@ -128,6 +130,7 @@ def _validation_evidence(recent: pd.DataFrame, now: datetime | None) -> Evidence
         timestamp=latest["timestamp"].to_pydatetime(),
         product_type=latest["product_type"],
         **{sensor: float(latest[sensor]) for sensor in SENSOR_FIELDS},
+        commanded_speed_rpm=float_or_none(latest.get("commanded_speed_rpm")),
     )
     previous = recent.iloc[-2]["timestamp"].to_pydatetime() if len(recent) > 1 else None
     result = validate_reading(reading, previous_timestamp=previous, now=now or reading.timestamp)
@@ -148,7 +151,9 @@ def _validation_evidence(recent: pd.DataFrame, now: datetime | None) -> Evidence
 
 def retrieval_topics(anomaly: dict | None, latest_wear: float) -> list[str]:
     topics: list[str] = []
-    if anomaly and anomaly.get("alarm"):
+    if anomaly and anomaly["speed"]["alarm"]:
+        topics.append(_SPEED_TOPIC)
+    if anomaly and anomaly["detector_alarm"]:
         for item in anomaly.get("top_features", []):
             feature, direction = item["feature"], item["direction"]
             if feature.endswith(ROLLING_SUFFIX):
@@ -183,12 +188,16 @@ def gather_evidence(
     if mode == "full":
         anomaly = None
         if context.anomaly_monitor is not None:
-            anomaly = context.anomaly_monitor.assess(recent).to_dict()
+            machine = context.registry.get(machine_id) if context.registry else None
+            anomaly = context.anomaly_monitor.assess(
+                recent,
+                command_includes_override=machine.command_includes_override if machine else None,
+            ).to_dict()
             items.append(
                 Evidence(
                     "ANO-1",
                     "anomaly",
-                    "Anomaly monitor status (threshold detector, contextual features)",
+                    "Anomaly monitor status (threshold detector and speed-drift check)",
                     anomaly,
                     "intelligence.anomaly.monitor (calibrated on simulated healthy data)",
                 )

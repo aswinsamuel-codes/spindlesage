@@ -23,7 +23,9 @@ charter:
 
 The rule-based engine is deterministic and was written alongside these
 scenarios, so its scores show what the evidence makes possible, not what an
-LLM would do. H2 and H3 are about the LLM engine; run with --engines claude.
+LLM would do. The commanded spindle speed is removed unless
+`commanded_speed` is set, which keeps the published runs reproducible. H2 and H3
+are about the LLM engine; run with --engines claude.
 """
 
 from __future__ import annotations
@@ -177,6 +179,7 @@ class ExperimentCConfig:
     ai4i_path: str | None = "datasets/raw/ai4i2020/ai4i2020.csv"
     claude_model: str = DEFAULT_MODEL
     claude_effort: str = "high"
+    commanded_speed: bool = False
 
     def __post_init__(self) -> None:
         if not self.engines or set(self.engines) - set(ENGINES):
@@ -238,6 +241,8 @@ def run_experiment_c(config: ExperimentCConfig) -> dict:
         if key not in contexts:
             context = build_demo_context(case.scenario, seed=case.seed, ai4i_path=None)
             context.risk_model = risk_model
+            if not config.commanded_speed:
+                context.readings = context.readings.drop(columns="commanded_speed_rpm")
             contexts[key] = context
         context = truncate_context(contexts[key], case.stage)
         for engine_name, engine in engines.items():
@@ -320,6 +325,7 @@ def render_summary_markdown(results: dict) -> str:
         f"{cfg['cases']} cases, {cfg['runs']} agent runs",
         f"- Engines: {list(cfg['engines'])}; modes: {list(cfg['modes'])}; "
         f"seeds {list(cfg['seeds'])}; stages {list(cfg['stages'])}",
+        f"- Commanded speed in telemetry: {'yes' if cfg['commanded_speed'] else 'no'}",
         f"- Failure-risk model: {results['dataset']['failure_risk_model']}",
         f"- Host: {results['environment']['host']}, git {results['environment']['git']['commit']}",
         "",

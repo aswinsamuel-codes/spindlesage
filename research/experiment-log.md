@@ -133,3 +133,37 @@ Before the retrieval fix below: full context 90% accuracy, right manual cited 60
 **Next:** run `--engines rules claude` (200 Claude calls at effort `high`; needs an API key and approval of the cost) to test H2 and H3 with an LLM.
 
 ---
+
+## 2026-12-21: Experiments B and C with the commanded spindle speed (simulation only)
+
+- **Code:** uncommitted v0.2 work on top of commit `708761c`
+- **Host:** development laptop, one job, seeds as in the earlier runs
+- **Change:** the simulator now reports `commanded_speed_rpm`, and a small deterministic rule (`intelligence/anomaly/speed.py`) compares it with measured speed. Both are optional here: B needs `--feature-sets ... contextual_speed`, C needs `--commanded-speed`. The default runs give the same results as before, checked run by run against `708761c`.
+
+**Simulation only.** The simulator's measured speed is the commanded speed plus small noise, and its drift fault is a ramp away from that command, which is exactly what the rule looks for. A perfect score on this fault is close to circular and says nothing about real spindles. The rule's limits are judgement, not calibrated values.
+
+### Experiment B
+
+`contextual_speed` uses the contextual features and alarms when the detector or the speed rule does.
+
+| Detector / features | Detection recall | Detection precision | False alarms per hour | Median delay (min) |
+|---|---|---|---|---|
+| Threshold / contextual (unchanged) | 0.808 +/- 0.076 | 0.874 +/- 0.075 | 0.021 +/- 0.015 | 5.0 +/- 0.7 |
+| Threshold / contextual_speed | 1.000 +/- 0.000 | 0.897 +/- 0.065 | 0.021 +/- 0.015 | 5.6 +/- 0.8 |
+| Isolation Forest / contextual (unchanged) | 0.233 +/- 0.146 | 0.545 +/- 0.221 | 0.025 +/- 0.011 | 33.7 +/- 16.0 |
+| Isolation Forest / contextual_speed | 0.483 +/- 0.146 | 0.784 +/- 0.098 | 0.025 +/- 0.011 | 20.2 +/- 5.3 |
+
+Speed-drift recall is 1.00 for both detectors with the rule, against 0.12 (threshold) and 0.00 (Isolation Forest) without it.
+
+### Experiment C (rule-based engine, full context)
+
+| Seeds | Commanded speed | Accuracy | Fault detection | False alarms | Right manual cited | Speed drift, early / late |
+|---|---|---|---|---|---|---|
+| 0-4 | no (default) | 90% | 75% | 0% | 75% | 0 / 0 |
+| 0-4 | yes | 100% | 100% | 0% | 100% | 100 / 100 |
+| 5-9 | no (default) | 91% | 78% | 0% | 78% | 0 / 20 |
+| 5-9 | yes | 100% | 100% | 0% | 100% | 100 / 100 |
+
+**Tuned after a first look:** the first version of the rule missed one case (seed 0, late), because a new job restarted the check two samples before the window ended. An active drift alarm now stays on through a change of command, and one bad reading can no longer raise an alarm. The numbers above are from the final rule. That fix was made after seeing seeds 0-4, so their score is not an independent test.
+
+---
