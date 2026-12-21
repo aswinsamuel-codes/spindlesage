@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AgentResult, Approval } from "../api";
-import { humanize } from "../format";
+import { humanize, plural } from "../format";
+import { EvidenceContent, PendingApprovalNote } from "./EvidenceContent";
 import { ApprovalBadge, Badge, RiskBadge, UrgencyBadge } from "./StatusBadge";
 
 function Citations({
@@ -30,11 +31,6 @@ function Citations({
   );
 }
 
-function renderContent(content: Record<string, unknown>): string {
-  if (typeof content.text === "string") return content.text;
-  return JSON.stringify(content, null, 2);
-}
-
 /** Shows one agent result: findings and actions with their cited evidence. */
 export function RecommendationPanel({
   result,
@@ -47,7 +43,10 @@ export function RecommendationPanel({
 }) {
   const [selected, setSelected] = useState<string | null>(null);
   const [scrollRequest, setScrollRequest] = useState(0);
+  const evidenceList = useRef<HTMLDetailsElement>(null);
   const rec = result.recommendation;
+  const pending = approvals.filter((a) => a.status === "pending").length;
+  const exampleId = [...rec.findings, ...rec.actions].flatMap((c) => c.evidence_ids)[0];
   const approvalFor = (index: number) => approvals.find((a) => a.action_index === index);
   const evidenceDomId = (id: string) => `evidence-${recommendationId ?? "new"}-${id}`;
 
@@ -56,13 +55,14 @@ export function RecommendationPanel({
     setScrollRequest((n) => n + 1);
   };
 
-  // Scroll after React has rendered the opened evidence list.
+  // Open the evidence list (also if the user closed it since), then scroll to the cited item.
   useEffect(() => {
     if (selected === null) return;
+    if (evidenceList.current) evidenceList.current.open = true;
     const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     document
       .getElementById(evidenceDomId(selected))
-      ?.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "nearest" });
+      ?.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "center" });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scrollRequest]);
 
@@ -87,6 +87,12 @@ export function RecommendationPanel({
         </p>
       )}
       <p style={{ margin: 0, fontSize: 15 }}>{rec.summary}</p>
+      <PendingApprovalNote count={pending} />
+      {exampleId && (
+        <p className="muted small" style={{ margin: 0 }}>
+          Select a tag such as {exampleId} to see the evidence behind a statement.
+        </p>
+      )}
 
       {rec.findings.length > 0 && (
         <div>
@@ -142,11 +148,11 @@ export function RecommendationPanel({
         ) : (
           <Badge tone="critical" label="Failed" />
         )}{" "}
-        {result.guard.claims} claims, {result.guard.uncited_claims} uncited, {result.guard.unknown_citations} unknown
-        citations
+        {plural(result.guard.claims, "claim")} checked · {result.guard.uncited_claims} without a citation ·{" "}
+        {plural(result.guard.unknown_citations, "citation")} to unknown evidence
       </p>
 
-      <details open={selected !== null}>
+      <details ref={evidenceList}>
         <summary>Evidence ({result.evidence.items.length} items)</summary>
         <ul className="plain" style={{ marginTop: 8 }}>
           {result.evidence.items.map((e) => (
@@ -169,9 +175,7 @@ export function RecommendationPanel({
               <p className="muted small" style={{ margin: "4px 0" }}>
                 {e.source}
               </p>
-              <pre className="mono" style={{ whiteSpace: "pre-wrap", margin: 0, maxHeight: 220, overflow: "auto" }}>
-                {renderContent(e.content)}
-              </pre>
+              <EvidenceContent content={e.content} />
             </li>
           ))}
         </ul>

@@ -27,7 +27,9 @@ export function RecommendationView({ recommendationId }: { recommendationId: str
       <section className="card">
         <RecommendationPanel result={data.payload} approvals={data.approvals} recommendationId={data.id} />
       </section>
-      {data.approvals.length > 0 && <a href="#/approvals">Go to approvals →</a>}
+      {data.approvals.length > 0 && !data.approvals.some((a) => a.status === "pending") && (
+        <a href="#/approvals">Go to approvals →</a>
+      )}
     </>
   );
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { ApiClient, ApiError, type Me } from "./api";
+import { LeakAlerts } from "./components/LeakAlerts";
 import { SessionProvider, readStoredKey, storeKey, useSession } from "./session";
 import { ApprovalsView } from "./views/Approvals";
 import { AuditView } from "./views/Audit";
@@ -101,10 +102,12 @@ function TopBar({ route }: { route: Route }) {
 
 function Shell() {
   const route = useRoute();
+  const { can } = useSession();
   return (
     <>
       <TopBar route={route} />
       <main>
+        {can("read") && <LeakAlerts />}
         {route.name === "overview" && <Overview />}
         {route.name === "machine" && <MachineView machineId={route.id} />}
         {route.name === "recommendation" && <RecommendationView recommendationId={route.id} />}

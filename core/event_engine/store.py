@@ -59,6 +59,24 @@ CREATE TABLE IF NOT EXISTS approvals (
 );
 CREATE INDEX IF NOT EXISTS idx_approval_status ON approvals (status, created_utc);
 
+CREATE TABLE IF NOT EXISTS leak_alerts (
+    id TEXT PRIMARY KEY,
+    machine_id TEXT NOT NULL,
+    created_utc TEXT NOT NULL,
+    updated_utc TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    area_percent REAL NOT NULL,
+    seconds_visible REAL NOT NULL,
+    simulated INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    acknowledged_by TEXT,
+    acknowledged_utc TEXT,
+    note TEXT,
+    snapshot BLOB
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_one_open_leak ON leak_alerts (machine_id)
+    WHERE status = 'open';
+
 CREATE TABLE IF NOT EXISTS audit_events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id TEXT NOT NULL UNIQUE,
@@ -293,6 +311,59 @@ class OperationsStore:
         with self._lock:
             rows = self._conn.execute(query, params).fetchall()
         return [_approval(r) for r in rows]
+
+    # -- leak alerts --------------------------------------------------------
+
+    def save_leak_alert(
+        self, conn: sqlite3.Connection, alert: dict, snapshot: bytes | None = None
+    ) -> None:
+        """Insert or update. Without a snapshot, the stored picture is kept."""
+        conn.execute(
+            "INSERT INTO leak_alerts (id, machine_id, created_utc, updated_utc, severity,"
+            " area_percent, seconds_visible, simulated, status, acknowledged_by,"
+            " acknowledged_utc, note, snapshot) VALUES (:id, :machine_id, :created_utc,"
+            " :updated_utc, :severity, :area_percent, :seconds_visible, :simulated, :status,"
+            " :acknowledged_by, :acknowledged_utc, :note, :snapshot)"
+            " ON CONFLICT (id) DO UPDATE SET updated_utc = excluded.updated_utc,"
+            " severity = excluded.severity, area_percent = excluded.area_percent,"
+            " seconds_visible = excluded.seconds_visible, simulated = excluded.simulated,"
+            " status = excluded.status, acknowledged_by = excluded.acknowledged_by,"
+            " acknowledged_utc = excluded.acknowledged_utc, note = excluded.note,"
+            " snapshot = COALESCE(excluded.snapshot, snapshot)",
+            {**alert, "snapshot": snapshot},
+        )
+
+    def _leak_alerts(self, where: str, params: tuple) -> list[dict]:
+        # `where` is always one of the fixed strings below; values are bound parameters.
+        query = (
+            "SELECT id, machine_id, created_utc, updated_utc, severity, area_percent,"
+            " seconds_visible, simulated, status, acknowledged_by, acknowledged_utc, note"
+            " FROM leak_alerts " + where
+        )
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [{**dict(r), "simulated": bool(r["simulated"])} for r in rows]
+
+    def open_leak_alert(self, machine_id: str) -> dict | None:
+        rows = self._leak_alerts("WHERE machine_id = ? AND status = 'open'", (machine_id,))
+        return rows[0] if rows else None
+
+    def get_leak_alert(self, alert_id: str) -> dict | None:
+        rows = self._leak_alerts("WHERE id = ?", (alert_id,))
+        return rows[0] if rows else None
+
+    def list_leak_alerts(self, limit: int = 50) -> list[dict]:
+        """Open alerts first, then the newest."""
+        return self._leak_alerts(
+            "ORDER BY status = 'open' DESC, created_utc DESC LIMIT ?", (limit,)
+        )
+
+    def leak_snapshot(self, alert_id: str) -> bytes | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT snapshot FROM leak_alerts WHERE id = ?", (alert_id,)
+            ).fetchone()
+        return row["snapshot"] if row else None
 
 
 def _recommendation(row: sqlite3.Row) -> dict:

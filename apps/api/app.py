@@ -9,6 +9,9 @@ those writes an audit record.
 # No "from __future__ import annotations" in this module: FastAPI must resolve
 # the dependency aliases defined inside create_app() when routes are declared.
 
+import base64
+import binascii
+import hashlib
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -22,8 +25,17 @@ from apps.api.security import FailedAuthThrottle, SecurityMiddleware
 from apps.api.services import Services, build_services
 from apps.api.settings import Settings
 from core.event_engine.approvals import ApprovalError
+from core.event_engine.leaks import LeakAlertService
 from core.event_engine.roles import Permission, Principal
 from core.telemetry.schema import CncTelemetryReading
+from intelligence.acoustic.analysts import (
+    AcousticAnalyst,
+    AcousticInput,
+    AnalystError,
+    default_analysts,
+    openai_unavailable,
+)
+from intelligence.acoustic.features import AudioError, measure, read_wav, spectrogram_png
 from intelligence.agent.agent import OperationsAgent
 from intelligence.agent.tools import AgentContext
 
@@ -44,16 +56,40 @@ class DecisionRequest(BaseModel):
     note: str | None = Field(default=None, max_length=2000)
 
 
+class AcousticRequest(BaseModel):
+    """Base64 WAV clips, 16-bit mono, up to 10 seconds each."""
+
+    recording: str = Field(min_length=1)
+    reference: str | None = None
+    provider: Literal["none", "claude", "openai"] = "none"
+
+
+class CameraHeartbeat(BaseModel):
+    state: Literal["learning", "clear", "changed", "alert", "view_blocked", "no_video"]
+    simulated: bool = False
+
+
+class LeakReport(BaseModel):
+    severity: Literal["emergency", "warning"]
+    area_percent: float = Field(ge=0, le=100)
+    seconds_visible: float = Field(ge=0)
+    simulated: bool = False
+    snapshot: str = Field(min_length=1, max_length=600_000)  # base64 JPEG
+
+
 def create_app(
     settings: Settings | None = None,
     services: Services | None = None,
     keys: ApiKeyRegistry | None = None,
     dashboard_dir: Path | None = None,
     throttle: FailedAuthThrottle | None = None,
+    analysts: dict[str, AcousticAnalyst] | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     services = services or build_services(settings)
     keys = keys if keys is not None else ApiKeyRegistry.from_file(settings.api_keys_file)
+    analysts = analysts if analysts is not None else default_analysts()
+    leaks = LeakAlertService(services.store, clock=services.approvals.clock)
 
     docs = settings.expose_docs
     app = FastAPI(
@@ -270,6 +306,131 @@ def create_app(
             **row,
             "approvals": services.store.list_approvals(recommendation_id=recommendation_id),
         }
+
+    # -- sound --------------------------------------------------------------------------
+    # Advisory only: a sound result never opens an approval or an action. The audio is
+    # measured in memory and discarded; only its hash and the outcome are audited.
+
+    @app.get("/acoustic/providers")
+    def acoustic_providers(_: Reader) -> list[dict]:
+        # Claude can sign in without an environment variable, so problems with its
+        # credentials only show up when it is called.
+        return [
+            {"id": "claude", "label": "Claude", "unavailable": None},
+            {"id": "openai", "label": "OpenAI or compatible", "unavailable": openai_unavailable()},
+        ]
+
+    @app.post("/machines/{machine_id}/acoustic")
+    def analyse_sound(
+        machine_id: Machine,
+        principal: Annotated[Principal, Depends(require(Permission.REQUEST_RECOMMENDATION))],
+        body: AcousticRequest,
+    ) -> dict:
+        def load(encoded: str) -> tuple[bytes, dict, bytes]:
+            data = base64.b64decode(encoded, validate=True)
+            clip = read_wav(data)
+            return data, measure(clip), spectrogram_png(clip)
+
+        try:
+            data, measurements, picture = load(body.recording)
+            reference = load(body.reference) if body.reference else None
+        except (AudioError, binascii.Error) as exc:
+            detail = (
+                str(exc) if isinstance(exc, AudioError) else "The recording is not valid base64"
+            )
+            raise HTTPException(status_code=422, detail=detail) from exc
+
+        assessment, error, analyst = None, None, analysts.get(body.provider)
+        if analyst is not None:
+            machine = services.registry.get(machine_id)
+            item = AcousticInput(
+                machine=machine.model,
+                measurements=measurements,
+                spectrogram=picture,
+                reference=reference[1] if reference else None,
+                reference_spectrogram=reference[2] if reference else None,
+            )
+            try:
+                assessment = analyst.assess(item).model_dump()
+            except AnalystError as exc:
+                error = str(exc)
+
+        with services.store.transaction() as conn:
+            services.store.append_audit(
+                conn,
+                ts_utc=services.approvals.clock().isoformat(),
+                actor=principal.user_id,
+                actor_role=principal.role.value,
+                action="acoustic.analysed",
+                subject_type="machine",
+                subject_id=machine_id,
+                details={
+                    "provider": body.provider,
+                    "model": analyst.model if analyst is not None else None,
+                    "recording_sha256": hashlib.sha256(data).hexdigest(),
+                    "had_reference": reference is not None,
+                    "assessment": assessment["assessment"] if assessment else None,
+                    "confidence": assessment["confidence"] if assessment else None,
+                    "error": error,
+                },
+            )
+        return {
+            "machine_id": machine_id,
+            "provider": body.provider,
+            "model": analyst.model if analyst is not None else None,
+            "measurements": measurements,
+            "reference": reference[1] if reference else None,
+            "spectrogram": base64.standard_b64encode(picture).decode("ascii"),
+            "assessment": assessment,
+            "error": error,
+        }
+
+    # -- camera leak alerts ---------------------------------------------------------------
+    # Alerts tell people. There is no endpoint that stops a machine or closes a valve.
+
+    CameraGateway = Annotated[Principal, Depends(require(Permission.INGEST_TELEMETRY))]
+
+    @app.post("/machines/{machine_id}/camera")
+    def camera_heartbeat(machine_id: Machine, _: CameraGateway, body: CameraHeartbeat) -> dict:
+        leaks.camera_seen(machine_id, body.state, body.simulated)
+        return {"ok": True}
+
+    @app.post("/machines/{machine_id}/leak-alerts", status_code=201)
+    def report_leak(machine_id: Machine, principal: CameraGateway, body: LeakReport) -> dict:
+        try:
+            picture = base64.b64decode(body.snapshot, validate=True)
+        except binascii.Error:
+            picture = b""
+        if not picture.startswith(b"\xff\xd8\xff"):
+            raise HTTPException(status_code=422, detail="The snapshot must be a base64 JPEG")
+        return leaks.report(
+            machine_id,
+            principal,
+            severity=body.severity,
+            area_percent=body.area_percent,
+            seconds_visible=body.seconds_visible,
+            simulated=body.simulated,
+            snapshot=picture,
+        )
+
+    @app.get("/leak-alerts")
+    def leak_alerts(_: Reader) -> dict:
+        return {"alerts": services.store.list_leak_alerts(), "cameras": leaks.cameras()}
+
+    @app.get("/leak-alerts/{alert_id}/snapshot")
+    def leak_snapshot(alert_id: str, _: Reader) -> dict:
+        picture = services.store.leak_snapshot(alert_id)
+        if picture is None:
+            raise HTTPException(status_code=404, detail="No picture for this alert")
+        return {"jpeg": base64.standard_b64encode(picture).decode("ascii")}
+
+    @app.post("/leak-alerts/{alert_id}/acknowledge")
+    def acknowledge_leak(
+        alert_id: str,
+        principal: Annotated[Principal, Depends(require(Permission.COMPLETE_ACTION))],
+        body: DecisionRequest,
+    ) -> dict:
+        return leaks.acknowledge(alert_id, principal, body.note)
 
     # -- approvals ------------------------------------------------------------------
 

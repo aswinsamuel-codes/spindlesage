@@ -181,6 +181,8 @@ The timeline is provisional and depends on research and validation results.
 
 **Phase 2:** multi-machine support, real industrial telemetry, OPC UA deployment, CMMS integration, maintenance team feedback.
 
+**Portable sensor (planned):** a small device that clips onto a machine, reads vibration and other signals, and warns of developing problems. It would send readings through the same ingest-only API.
+
 **Phase 3:** production optimization, quality inspection, multi-agent workflows, multi-factory deployment, enterprise analytics.
 
 ## 14. Definition of success

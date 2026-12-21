@@ -31,9 +31,12 @@ BASE_HEADERS = {
 # The dashboard is a static, same-origin bundle: no inline scripts, no third parties.
 DASHBOARD_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-    "connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+    "connect-src 'self'; font-src 'self'; media-src 'self' blob:; "
+    "frame-ancestors 'none'; base-uri 'none'; "
     "form-action 'self'; object-src 'none'"
 )
+
+DASHBOARD_PERMISSIONS = "camera=(), microphone=(self), geolocation=()"
 
 
 class FailedAuthThrottle:
@@ -90,6 +93,8 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         if path.startswith("/dashboard"):
             response.headers["Content-Security-Policy"] = DASHBOARD_CSP
+            # The sound page records only after the user clicks and the browser asks them.
+            response.headers["Permissions-Policy"] = DASHBOARD_PERMISSIONS
         elif not path.startswith(("/docs", "/redoc", "/openapi.json")):
             # Data responses may contain operational details: never cache them.
             response.headers["Cache-Control"] = "no-store"

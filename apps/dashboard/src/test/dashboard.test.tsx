@@ -1,12 +1,15 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { ApiClient, ApiError, type Approval, type Me } from "../api";
+import { ApiClient, ApiError, type AgentResult, type Anomaly, type Approval, type Me } from "../api";
 import { App, parseRoute } from "../App";
 import { LineChart } from "../components/LineChart";
-import { featureLabel, fmtRelative, powerKw, tempRise } from "../format";
+import { RecommendationPanel } from "../components/RecommendationPanel";
+import { deviationText, featureLabel, fmtMeasure, fmtRelative, powerKw, tempRise } from "../format";
 import { SessionProvider } from "../session";
 import { ApprovalsView } from "../views/Approvals";
+import { MachineView } from "../views/MachineDetail";
+import { Overview } from "../views/Overview";
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -54,6 +57,18 @@ describe("format", () => {
     expect(featureLabel("torque_nm_log_rolling_std")).toBe("Torque variability");
   });
 
+  it("describes a deviation in the agent's words", () => {
+    expect(deviationText({ exceedance_band_widths: 10.41, direction: "above" })).toBe(
+      "above its healthy range by 10.4 times that range's width",
+    );
+  });
+
+  it("never rounds a small value to zero", () => {
+    expect(fmtMeasure(0.0042, 1)).toBe("0.004");
+    expect(fmtMeasure(0, 1)).toBe("0.0");
+    expect(fmtMeasure(1499.6, 0)).toBe("1,500");
+  });
+
   it("formats relative times", () => {
     const now = new Date("2026-01-01T00:00:00Z");
     expect(fmtRelative("2026-01-01T08:00:00Z", now)).toBe("in 8 h");
@@ -84,6 +99,8 @@ function fakeClient(overrides: Partial<Record<keyof ApiClient, unknown>>): ApiCl
     machines: vi.fn().mockResolvedValue([]),
     status: vi.fn(),
     approvals: vi.fn().mockResolvedValue([]),
+    leakAlerts: vi.fn().mockResolvedValue({ alerts: [], cameras: [] }),
+    acousticProviders: vi.fn().mockResolvedValue([]),
   };
   return { ...base, ...overrides } as unknown as ApiClient;
 }
@@ -169,6 +186,177 @@ describe("approvals", () => {
     renderApprovals(LEAD, [approval({})], decide);
     await userEvent.click(await screen.findByRole("button", { name: "Reject" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("needs a note");
+  });
+});
+
+const ANOMALY: Anomaly = {
+  alarm: true,
+  score: 10.41,
+  threshold: 0.02,
+  consecutive_exceedances: 12,
+  top_features: [{ feature: "temp_rise_k", exceedance_band_widths: 10.41, direction: "above" }],
+  samples: 60,
+};
+const MACHINE = {
+  machine_id: "cnc-sim-01",
+  name: "Mill 1",
+  model: "Sim",
+  location: "Cell A",
+  product_type: "M",
+  readings_buffered: 0,
+  last_reading_utc: null,
+  pending_approvals: 1,
+};
+const STATUS = { machine_id: "cnc-sim-01", latest_reading: null, anomaly: ANOMALY, pending_approvals: 1 };
+
+describe("anomaly wording", () => {
+  const sentence = "Temperature rise over ambient is above its healthy range by 10.4 times that range's width";
+
+  it("is plain on the overview", async () => {
+    const client = fakeClient({
+      machines: vi.fn().mockResolvedValue([MACHINE]),
+      status: vi.fn().mockResolvedValue(STATUS),
+    });
+    const { container } = render(
+      <SessionProvider client={client} me={VIEWER} onSignOut={() => {}}>
+        <Overview />
+      </SessionProvider>,
+    );
+    await screen.findByText("Mill 1");
+    expect(container).toHaveTextContent(`${sentence}.`);
+    expect(container).toHaveTextContent("1 machine ·");
+    expect(container).not.toHaveTextContent("band widths");
+  });
+
+  it("is plain on the machine page", async () => {
+    const client = fakeClient({
+      machine: vi.fn().mockResolvedValue({ ...MACHINE, maintenance_history: [] }),
+      status: vi.fn().mockResolvedValue(STATUS),
+      telemetry: vi.fn().mockResolvedValue({ readings: [] }),
+      recommendations: vi.fn().mockResolvedValue([]),
+    });
+    const { container } = render(
+      <SessionProvider client={client} me={VIEWER} onSignOut={() => {}}>
+        <MachineView machineId="cnc-sim-01" />
+      </SessionProvider>,
+    );
+    await screen.findByRole("heading", { name: "Mill 1" });
+    expect(container).toHaveTextContent(sentence);
+    expect(container).not.toHaveTextContent("band widths");
+  });
+});
+
+function agentResult(): AgentResult {
+  const item = (evidence_id: string, content: Record<string, unknown>) => ({
+    evidence_id,
+    kind: "test",
+    title: `Title ${evidence_id}`,
+    content,
+    source: "test source",
+  });
+  return {
+    created_utc: "2026-11-21T09:00:00+00:00",
+    machine_id: "cnc-sim-01",
+    engine: "rules",
+    primary_engine: "rules",
+    fallback_reason: null,
+    approval_status: "pending_approval",
+    recommendation: {
+      machine_id: "cnc-sim-01",
+      risk_level: "high",
+      summary: "Summary",
+      findings: [{ statement: "Too hot.", evidence_ids: ["ANO-1"] }],
+      actions: [{ action_type: "inspect", description: "Inspect", urgency: "immediate", evidence_ids: ["DOC-1"] }],
+      uncertainties: [],
+    },
+    guard: { passed: true, claims: 2, uncited_claims: 0, unknown_citations: 0, issues: [] },
+    evidence: {
+      machine_id: "cnc-sim-01",
+      mode: "full",
+      as_of: "2026-11-21T09:00:00+00:00",
+      items: [
+        item("ANO-1", { ...ANOMALY, brand_new_key: { inner_note: "still visible" } }),
+        item("TEL-2", { torque_nm: { min: 38.123, mean: 40, max: 42.456, change: 1.234 } }),
+        item("VAL-1", {
+          ok: false,
+          issues: [{ rule: "outside_envelope", severity: "warning", message: "torque too high" }],
+        }),
+        item("PRED-1", { latest_failure_probability: 0.034, model: { sha256: "abc123" } }),
+        item("DOC-1", { chunk_id: "manual#1", text: "Lock out <b>first</b>." }),
+      ],
+    },
+  };
+}
+
+function evidenceItem(id: string): HTMLElement {
+  return screen.getByText(`Title ${id}`).closest("li")!;
+}
+
+describe("recommendation evidence", () => {
+  it("opens the cited evidence, and reopens it after the list was closed", async () => {
+    // jsdom does not implement scrollIntoView.
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+    render(<RecommendationPanel result={agentResult()} approvals={[]} />);
+    const list = screen.getByText("Evidence (5 items)").closest("details")!;
+    expect(list.open).toBe(false);
+    await userEvent.click(screen.getByRole("button", { name: "ANO-1" }));
+    expect(list.open).toBe(true);
+    list.open = false;
+    await userEvent.click(screen.getByRole("button", { name: "DOC-1" }));
+    expect(list.open).toBe(true);
+    expect(scrollIntoView).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows object content with labels and units, including unknown keys", () => {
+    render(<RecommendationPanel result={agentResult()} approvals={[]} />);
+    const readable = (id: string) => evidenceItem(id).querySelector("dl")!;
+    expect(readable("ANO-1")).toHaveTextContent("Alarm activeYes");
+    expect(readable("ANO-1")).toHaveTextContent(
+      "Temperature rise over ambient is above its healthy range by 10.4 times that range's width",
+    );
+    expect(readable("ANO-1")).toHaveTextContent("Brand new keyInner notestill visible");
+    expect(readable("TEL-2")).toHaveTextContent(
+      "Torquelowest 38.1 Nm · average 40.0 Nm · highest 42.5 Nm · change +1.2 Nm",
+    );
+    expect(readable("VAL-1")).toHaveTextContent("Checks passedNo");
+    expect(readable("VAL-1")).toHaveTextContent("Warning: torque too highRuleoutside_envelope");
+    expect(readable("PRED-1")).toHaveTextContent("Failure probability, latest reading3.4%");
+    expect(readable("PRED-1")).toHaveTextContent("abc123");
+  });
+
+  it("keeps the exact payload under Raw data", () => {
+    const result = agentResult();
+    render(<RecommendationPanel result={result} approvals={[]} />);
+    for (const { evidence_id, content } of result.evidence.items) {
+      const raw = evidenceItem(evidence_id).querySelector("details")!;
+      expect(raw.open).toBe(false);
+      expect(raw.querySelector("summary")).toHaveTextContent("Raw data");
+      expect(JSON.parse(raw.querySelector("pre")!.textContent!)).toEqual(content);
+    }
+  });
+
+  it("shows text evidence as plain text, not HTML", () => {
+    render(<RecommendationPanel result={agentResult()} approvals={[]} />);
+    expect(screen.getByText("Lock out <b>first</b>.")).toBeInTheDocument();
+    expect(evidenceItem("DOC-1").querySelector("b")).toBeNull();
+  });
+});
+
+describe("next step after a recommendation", () => {
+  it("links to Approvals while actions are pending", () => {
+    const { rerender } = render(<RecommendationPanel result={agentResult()} approvals={[approval({})]} />);
+    expect(screen.getByText("1 action is waiting for a maintenance lead's approval.")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Go to Approvals/ })).toHaveAttribute("href", "#/approvals");
+    rerender(
+      <RecommendationPanel result={agentResult()} approvals={[approval({}), approval({ id: "ap-2", action_index: 1 })]} />,
+    );
+    expect(screen.getByText("2 actions are waiting for a maintenance lead's approval.")).toBeInTheDocument();
+  });
+
+  it("says nothing when no action is pending", () => {
+    render(<RecommendationPanel result={agentResult()} approvals={[approval({ status: "approved" })]} />);
+    expect(screen.queryByText(/waiting for a maintenance lead/)).not.toBeInTheDocument();
   });
 });
 

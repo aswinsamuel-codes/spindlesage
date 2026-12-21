@@ -25,6 +25,8 @@ Transitive runtime dependencies pulled in by these (scipy, threadpoolctl, python
 | Extra | Package | Licence | Purpose |
 |---|---|---|---|
 | `opcua` | asyncua (pulls in cryptography Apache-2.0/BSD, aiosqlite MIT, sortedcontainers Apache-2.0, pytz MIT) | **LGPL-3.0** | OPC UA simulator and collector |
+| `openai` | openai | Apache-2.0 | OpenAI or compatible sound check |
+| `camera` | opencv-python-headless (bundles FFmpeg, LGPL-2.1) | Apache-2.0 | Camera leak watcher |
 
 asyncua is LGPL-3.0. SpindleSage imports it unmodified as a separate library, which LGPL-3.0 permits from an Apache-2.0 project; anyone distributing a modified asyncua must publish those modifications under the LGPL. It is kept as an optional extra so the core install contains no LGPL code. **Needs a final review by the project owner before the first release.**
 

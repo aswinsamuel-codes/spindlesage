@@ -269,6 +269,47 @@ main {
   margin: 0;
 }
 
+/* Evidence shown as label/value rows; stacks on narrow screens. */
+.kv.evidence {
+  grid-template-columns: fit-content(45%) minmax(0, 1fr);
+}
+.kv.evidence > div {
+  display: contents;
+}
+.kv.evidence dd {
+  overflow-wrap: anywhere;
+}
+.kv.evidence ul {
+  margin: 0;
+  padding-left: 18px;
+}
+.kv.evidence .kv {
+  margin: 0;
+}
+@media (max-width: 560px) {
+  .kv.evidence {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .kv.evidence > div {
+    display: block;
+  }
+}
+.raw {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 4px 0 0;
+  max-height: 220px;
+  overflow: auto;
+}
+
+.next-step {
+  margin: 0;
+  padding: 8px 12px;
+  background: var(--wash-warning);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
 .badge {
   display: inline-flex;
   align-items: center;

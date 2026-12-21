@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -160,6 +161,95 @@ class TestRuleEngine:
         cited_kinds = {bundle.get(i).kind for i in action.evidence_ids}
         assert {"anomaly", "document", "history"} <= cited_kinds
         assert "lockout" in action.description
+
+    @pytest.mark.parametrize("scenario", SCENARIOS)
+    @pytest.mark.parametrize("mode", ["sensor_only", "full"])
+    def test_text_has_no_raw_names_or_jargon(self, contexts, scenario, mode):
+        bundle = gather_evidence(DEMO_MACHINE, contexts[scenario], mode)
+        _assert_plain(RuleBasedEngine().recommend(bundle))
+
+    def test_overheat_summary_names_problem_action_and_approval(self, contexts):
+        bundle = gather_evidence(DEMO_MACHINE, contexts["spindle_overheat"], "full")
+        summary = RuleBasedEngine().recommend(bundle).summary
+        problem, rest = summary.split(" Proposed action: ")
+        assert "temperature rise over ambient" in problem
+        assert "above" in problem
+        assert "coolant" in rest
+        assert "maintenance lead must approve this action" in rest
+
+    @pytest.mark.parametrize("mode", ["sensor_only", "full"])
+    def test_healthy_summary_asks_for_no_approval(self, contexts, mode):
+        bundle = gather_evidence(DEMO_MACHINE, contexts["healthy"], mode)
+        summary = RuleBasedEngine().recommend(bundle).summary
+        assert "approve" not in summary
+        assert ("does not look for anomalies" in summary) == (mode == "sensor_only")
+
+    def test_several_problems(self):
+        rec = RuleBasedEngine().recommend(
+            _bundle(
+                wear=215.0,
+                issues=[
+                    {
+                        "rule": "outside_envelope",
+                        "severity": "warning",
+                        "message": "torque_nm=90.0 outside expected range [0.0, 85.0]",
+                    }
+                ],
+                top=[("torque_nm", 0.02, "above"), ("rotational_speed_rpm", 1.5, "below")],
+            )
+        )
+        _assert_plain(rec)
+        assert [a.action_type for a in rec.actions] == ["inspect", "inspect", "replace_tool"]
+        statements = [f.statement for f in rec.findings]
+        assert "Validation warning: Torque 90.0 outside expected range [0.0, 85.0]." in statements
+        assert (
+            "Torque is above its healthy range by less than 0.1 times that range's width."
+            in statements
+        )
+        assert "The findings list further problems." in rec.summary
+        assert "change the cutting tool" in rec.summary
+        assert "must approve these actions" in rec.summary
+
+    def test_alarm_without_a_known_pattern(self):
+        top = [("torque_nm_log_rolling_std", 0.5, "above")]
+        rec = RuleBasedEngine().recommend(_bundle(top=top))
+        _assert_plain(rec)
+        assert "torque variability is above its healthy range" in rec.summary
+        assert "frozen" not in rec.summary
+        assert "logarithmic scale" in rec.findings[0].statement
+
+
+def _assert_plain(rec: Recommendation) -> None:
+    texts = [
+        rec.summary,
+        *(f.statement for f in rec.findings),
+        *(a.description for a in rec.actions),
+        *rec.uncertainties,
+    ]
+    for text in texts:
+        assert not re.search(r"[a-z]_[a-z]", text), text
+        assert "band width" not in text
+
+
+def _bundle(wear=10.0, issues=(), top=()) -> EvidenceBundle:
+    """A hand-made bundle with an active, sustained alarm."""
+    anomaly = {
+        "alarm": True,
+        "consecutive_exceedances": 12,
+        "top_features": [
+            {"feature": f, "exceedance_band_widths": x, "direction": d} for f, x, d in top
+        ],
+    }
+    return EvidenceBundle(
+        DEMO_MACHINE,
+        "full",
+        "now",
+        (
+            Evidence("TEL-1", "telemetry", "t", {"tool_wear_min": wear}, "s"),
+            Evidence("VAL-1", "validation", "v", {"ok": True, "issues": list(issues)}, "s"),
+            Evidence("ANO-1", "anomaly", "a", anomaly, "s"),
+        ),
+    )
 
 
 def _rec(**overrides) -> Recommendation:

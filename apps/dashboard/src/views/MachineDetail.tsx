@@ -2,8 +2,9 @@ import { useState } from "react";
 import type { CreatedRecommendation, MachineDetail, MachineStatus, Reading, RecommendationSummary } from "../api";
 import { LineChart, type Point } from "../components/LineChart";
 import { RecommendationPanel } from "../components/RecommendationPanel";
+import { SoundCheck } from "../components/SoundCheck";
 import { AlarmBadge, RiskBadge } from "../components/StatusBadge";
-import { featureLabel, fmtDateTime, fmtNumber, fmtTime, humanize, powerKw, tempRise } from "../format";
+import { deviationText, featureLabel, fmtDateTime, fmtNumber, fmtTime, humanize, plural, powerKw, tempRise } from "../format";
 import { usePolling, useSession } from "../session";
 
 const SERIES: { title: string; unit: string; digits: number; value: (r: Reading) => number }[] = [
@@ -81,14 +82,13 @@ export function MachineView({ machineId }: { machineId: string }) {
         <section className="card alert" aria-labelledby="alarm-heading">
           <h2 id="alarm-heading">Anomaly alarm</h2>
           <p className="secondary">
-            Above the alarm threshold for {anomaly.consecutive_exceedances} consecutive readings. Signals furthest
-            outside their normal range:
+            Above the alarm threshold for {plural(anomaly.consecutive_exceedances, "consecutive reading")}. Signals furthest outside
+            their healthy range, which was learned from simulated healthy running:
           </p>
           <ul>
             {anomaly.top_features.map((f) => (
               <li key={f.feature}>
-                <strong>{featureLabel(f.feature)}</strong>: {fmtNumber(f.exceedance_band_widths)} band widths{" "}
-                {f.direction} normal
+                <strong>{featureLabel(f.feature)}</strong> is {deviationText(f)}
               </li>
             ))}
           </ul>
@@ -134,6 +134,8 @@ export function MachineView({ machineId }: { machineId: string }) {
           )}
         </section>
       )}
+
+      {can("request_recommendation") && <SoundCheck key={machineId} machineId={machineId} />}
 
       <div className="spread">
         <h2>Telemetry, last {readings.length} readings</h2>

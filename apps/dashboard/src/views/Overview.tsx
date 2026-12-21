@@ -1,6 +1,6 @@
 import type { Machine, MachineStatus } from "../api";
 import { AlarmBadge } from "../components/StatusBadge";
-import { featureLabel, fmtDateTime, fmtNumber, powerKw, tempRise } from "../format";
+import { deviationText, featureLabel, fmtDateTime, fmtNumber, plural, powerKw, tempRise } from "../format";
 import { usePolling, useSession } from "../session";
 
 interface Row {
@@ -26,7 +26,7 @@ export function Overview() {
           <h1>Machines</h1>
           <p className="secondary">
             {data
-              ? `${data.length} machines · ${alarms} with an active anomaly alarm · ${pending} actions awaiting approval`
+              ? `${plural(data.length, "machine")} · ${alarms} with an active anomaly alarm · ${plural(pending, "action")} awaiting approval`
               : "Loading the cell…"}
           </p>
         </div>
@@ -59,8 +59,7 @@ export function Overview() {
                 {anomaly?.alarm && anomaly.top_features[0] && (
                   <p style={{ margin: "8px 0 0" }}>
                     <strong>{featureLabel(anomaly.top_features[0].feature)}</strong> is{" "}
-                    {fmtNumber(anomaly.top_features[0].exceedance_band_widths)} band widths{" "}
-                    {anomaly.top_features[0].direction} normal.
+                    {deviationText(anomaly.top_features[0])}.
                   </p>
                 )}
                 {reading ? (
@@ -82,7 +81,7 @@ export function Overview() {
                 <p className="muted small" style={{ margin: "8px 0 0" }}>
                   {machine.location}
                   {reading && ` · last reading ${fmtDateTime(reading.timestamp)}`}
-                  {status.pending_approvals > 0 && ` · ${status.pending_approvals} pending approval(s)`}
+                  {status.pending_approvals > 0 && ` · ${plural(status.pending_approvals, "pending approval")}`}
                 </p>
               </article>
             </a>

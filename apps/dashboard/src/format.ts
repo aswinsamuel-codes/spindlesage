@@ -17,6 +17,20 @@ export function fmtNumber(value: number, digits = 1): string {
   return value.toLocaleString("en-GB", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
+/** Rounds for reading, but never rounds a small non-zero value down to 0. Default: up to 3 decimals. */
+export function fmtMeasure(value: number, digits?: number): string {
+  if (value !== 0 && Math.abs(value) < 0.5 * 10 ** -(digits ?? 3))
+    return value.toLocaleString("en-GB", { maximumSignificantDigits: 1 });
+  return digits === undefined
+    ? value.toLocaleString("en-GB", { maximumFractionDigits: 3 })
+    : fmtNumber(value, digits);
+}
+
+/** Like fmtDateTime, but returns text that is not a date unchanged. */
+export const fmtTimestamp = (iso: string) => (Number.isNaN(Date.parse(iso)) ? iso : fmtDateTime(iso));
+
+export const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`;
+
 export function fmtRelative(iso: string, now: Date = new Date()): string {
   const minutes = Math.round((new Date(iso).getTime() - now.getTime()) / 60000);
   const abs = Math.abs(minutes);
@@ -48,4 +62,13 @@ export function featureLabel(feature: string): string {
     return `${FEATURE_LABELS[sensor] ?? humanize(sensor)} variability`;
   }
   return FEATURE_LABELS[feature] ?? humanize(feature);
+}
+
+/**
+ * How far a signal is outside its healthy range. The monitor learns that range
+ * (0.1st to 99.9th percentile) from healthy data and reports the distance
+ * beyond its nearest edge divided by the range's width.
+ */
+export function deviationText(f: { exceedance_band_widths: number; direction: "above" | "below" }): string {
+  return `${f.direction} its healthy range by ${fmtMeasure(f.exceedance_band_widths, 1)} times that range's width`;
 }

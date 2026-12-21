@@ -94,7 +94,11 @@ If the key is missing or the call fails, the agent falls back to the rule-based 
 | `SPINDLESAGE_DEMO_SCENARIO` | none | Preload simulated telemetry |
 | `SPINDLESAGE_APPROVAL_TTL_HOURS` | `8` | Approval request expiry |
 | `SPINDLESAGE_EXPOSE_DOCS` | `1` | `0` hides `/docs` and `/openapi.json` |
-| `SPINDLESAGE_INGEST_KEY` | none | Ingest key for the gateways |
+| `SPINDLESAGE_INGEST_KEY` | none | Ingest key for the gateways and the camera watcher |
+| `SPINDLESAGE_OPENAI_MODEL` | none | Model for the OpenAI sound check |
+| `SPINDLESAGE_CAMERA_URL` | none | Camera stream for leak alerts |
+
+Sound check and camera setup: [sound-and-camera.md](sound-and-camera.md).
 
 ## Troubleshooting
 

@@ -14,7 +14,7 @@ from typing import Protocol
 
 from pydantic import ValidationError
 
-from intelligence.agent.evidence import EvidenceBundle
+from intelligence.agent.evidence import Evidence, EvidenceBundle
 from intelligence.agent.schema import (
     RECOMMENDATION_JSON_SCHEMA,
     Finding,
@@ -60,6 +60,88 @@ def _history_matching(bundle: EvidenceBundle, *keywords: str) -> list[str]:
     return hits
 
 
+# Same wording as FEATURE_LABELS in apps/dashboard/src/format.ts.
+_FEATURE_LABELS: dict[str, str] = {
+    "air_temperature_k": "Air temperature",
+    "process_temperature_k": "Process temperature",
+    "rotational_speed_rpm": "Spindle speed",
+    "torque_nm": "Torque",
+    "tool_wear_min": "Tool wear",
+    "temp_rise_k": "Temperature rise over ambient",
+    "mech_power_w": "Cutting power",
+}
+
+
+def _label(feature: str) -> str:
+    if feature.endswith(ROLLING_SUFFIX):
+        return f"{_label(feature.removesuffix(ROLLING_SUFFIX))} variability"
+    return _FEATURE_LABELS.get(feature, feature.replace("_", " "))
+
+
+def _lower_first(text: str) -> str:
+    return text[:1].lower() + text[1:]
+
+
+def _sentence(text: str) -> str:
+    return f"{text[:1].upper()}{text[1:]}."
+
+
+def _join(parts: list[str]) -> str:
+    return " and ".join([", ".join(parts[:-1]), parts[-1]] if len(parts) > 1 else parts)
+
+
+def _plain_message(message: str) -> str:
+    """Replace raw field names in a validation message with their labels."""
+    for field, label in _FEATURE_LABELS.items():
+        message = message.replace(f"{field}=", f"{label} ")
+    return message
+
+
+def _exceedance_statement(feature: str, exceedance: float, direction: str) -> str:
+    """Say how far a signal is outside its healthy range.
+
+    The monitor reports (distance past the nearest limit) / (width of the range).
+    Variability is compared on a log10 scale, so its ratio only holds there.
+    """
+    amount = f"{exceedance:.1f}" if exceedance >= 0.05 else "less than 0.1"
+    scale = " on a logarithmic scale" if feature.endswith(ROLLING_SUFFIX) else ""
+    return (
+        f"{_label(feature)} is {direction} its healthy range by {amount} times that range's "
+        f"width{scale}."
+    )
+
+
+def _validation_problems(content: dict) -> list[str]:
+    problems = []
+    if not content["ok"]:
+        problems.append("the latest reading failed validation and may be invalid")
+    rules = {i["rule"] for i in content["issues"] if i["severity"] == "warning"}
+    if "outside_envelope" in rules:
+        problems.append("the latest reading is outside the expected operating range")
+    if "process_below_air_temperature" in rules:
+        problems.append("process temperature reads below air temperature")
+    return problems
+
+
+def _anomaly_problems(top_features: list[dict]) -> list[str]:
+    """Describe alarmed signals without naming a cause the monitor cannot prove."""
+    problems = []
+    groups: dict[str, list[str]] = {"above": [], "below": []}
+    for item in top_features:
+        feature, direction = item["feature"], item["direction"]
+        if feature.endswith(ROLLING_SUFFIX) and direction == "below":
+            sensor = _lower_first(_label(feature.removesuffix(ROLLING_SUFFIX)))
+            problems.append(f"the {sensor} signal varies less than normal and may be frozen")
+        else:
+            groups[direction].append(_lower_first(_label(feature)))
+    for direction, names in groups.items():
+        if len(names) == 1:
+            problems.append(f"{names[0]} is {direction} its healthy range")
+        elif names:
+            problems.append(f"{_join(names)} are {direction} their healthy ranges")
+    return problems or ["the anomaly alarm is active, but no single signal explains it"]
+
+
 class RuleBasedEngine:
     """Transparent rules mapping evidence to findings and proposed actions."""
 
@@ -69,20 +151,26 @@ class RuleBasedEngine:
         findings: list[Finding] = []
         actions: list[ProposedAction] = []
         uncertainties: list[str] = []
+        # Plain-language parts of the summary: what is wrong, and what to do about it.
+        problems: list[str] = []
+        steps: list[str] = []
         risk = "low"
         safety_docs = _docs_matching(bundle, "alarm-response-and-safety")
 
         validation = bundle.get("VAL-1")
         if validation is not None:
+            problems += _validation_problems(validation.content)
             for issue in validation.content["issues"]:
                 findings.append(
                     Finding(
-                        statement=f"Validation {issue['severity']}: {issue['message']}",
+                        statement=f"Validation {issue['severity']}: "
+                        f"{_plain_message(issue['message'])}.",
                         evidence_ids=["VAL-1"],
                     )
                 )
             if not validation.content["ok"]:
                 risk = "unknown"
+                steps.append("check the sensor and data path")
                 uncertainties.append("The latest reading failed validation and may be invalid.")
                 actions.append(
                     ProposedAction(
@@ -106,6 +194,7 @@ class RuleBasedEngine:
             ]
             if envelope:
                 risk = _raise(risk, "medium")
+                steps.append("inspect the machine at the next stop")
                 actions.append(
                     ProposedAction(
                         action_type="inspect",
@@ -120,9 +209,18 @@ class RuleBasedEngine:
         elif anomaly.content["alarm"]:
             sustained = anomaly.content["consecutive_exceedances"] >= 10
             handled: set[str] = set()
+            problems += _anomaly_problems(anomaly.content["top_features"])
             for item in anomaly.content["top_features"]:
                 self._feature_rules(
-                    bundle, item, sustained, safety_docs, handled, findings, actions, uncertainties
+                    bundle,
+                    item,
+                    sustained,
+                    safety_docs,
+                    handled,
+                    findings,
+                    actions,
+                    uncertainties,
+                    steps,
                 )
             if handled - {c for c in handled if c.startswith("frozen:")}:
                 risk = _raise(risk, "high" if sustained else "medium")
@@ -133,8 +231,9 @@ class RuleBasedEngine:
                 risk = _raise(risk, "medium")
                 uncertainties.append(
                     "The anomaly alarm is not linked to a known fault pattern; inspect the "
-                    "listed features manually."
+                    "listed signals manually."
                 )
+                steps.append("review the alarmed signals at the next stop")
                 actions.append(
                     ProposedAction(
                         action_type="inspect",
@@ -157,6 +256,8 @@ class RuleBasedEngine:
             uncertainties.append(prediction.content["caveat"])
             if p >= 0.5:
                 risk = _raise(risk, "medium")
+                problems.append(f"the failure-risk model gives an uncalibrated {p:.0%} score")
+                steps.append("schedule a maintenance check")
                 findings.append(
                     Finding(
                         statement=f"The failure-risk model gives {p:.0%} for the latest reading.",
@@ -178,6 +279,8 @@ class RuleBasedEngine:
         if wear >= 200:
             risk = _raise(risk, "medium")
             docs = _docs_matching(bundle, "tool-wear-and-breakage")
+            problems.append(f"tool wear is {wear:.0f} minutes, past the 200-minute guide")
+            steps.append("change the cutting tool")
             findings.append(
                 Finding(
                     statement=f"Tool wear is {wear:.0f} minutes, past the 200-minute guide.",
@@ -198,7 +301,7 @@ class RuleBasedEngine:
             actions.append(
                 ProposedAction(
                     action_type="continue_monitoring",
-                    description="No action needed; keep monitoring.",
+                    description="No action is proposed; keep monitoring.",
                     urgency="routine",
                     evidence_ids=cited,
                 )
@@ -207,7 +310,7 @@ class RuleBasedEngine:
         return Recommendation(
             machine_id=bundle.machine_id,
             risk_level=risk,
-            summary=self._summary(bundle.machine_id, risk, actions),
+            summary=self._summary(bundle.machine_id, problems, steps, anomaly),
             findings=findings,
             actions=actions,
             uncertainties=uncertainties,
@@ -227,15 +330,14 @@ class RuleBasedEngine:
 
     @classmethod
     def _feature_rules(
-        cls, bundle, item, sustained, safety_docs, handled, findings, actions, uncertainties
+        cls, bundle, item, sustained, safety_docs, handled, findings, actions, uncertainties, steps
     ):
         feature = item["feature"]
         exceedance = item["exceedance_band_widths"]
         direction = item["direction"]
         findings.append(
             Finding(
-                statement=f"{feature} is {exceedance:.1f} band widths {direction} its "
-                "healthy range.",
+                statement=_exceedance_statement(feature, exceedance, direction),
                 evidence_ids=["ANO-1"],
             )
         )
@@ -247,6 +349,7 @@ class RuleBasedEngine:
         if category == "thermal":
             docs = _docs_matching(bundle, "spindle-thermal")
             history = _history_matching(bundle, "spindle", "coolant", "bearing")
+            steps.append("inspect coolant flow and spindle lubrication")
             actions.append(
                 ProposedAction(
                     action_type="inspect",
@@ -266,6 +369,7 @@ class RuleBasedEngine:
                 )
         elif category == "tool":
             docs = _docs_matching(bundle, "tool-wear-and-breakage", "power-and-overstrain")
+            steps.append("inspect the cutting tool for chipping or breakage")
             actions.append(
                 ProposedAction(
                     action_type="inspect",
@@ -277,6 +381,7 @@ class RuleBasedEngine:
             )
         elif category == "speed":
             docs = _docs_matching(bundle, "spindle-speed-control")
+            steps.append("confirm the commanded spindle speed")
             uncertainties.append(
                 "Commanded spindle speed is not in the telemetry, so a speed drift cannot be "
                 "separated from a job change."
@@ -291,25 +396,54 @@ class RuleBasedEngine:
                 )
             )
         else:
-            sensor = category.removeprefix("frozen:")
+            sensor = _lower_first(_label(category.removeprefix("frozen:")))
             docs = _docs_matching(bundle, "sensor-faults")
+            steps.append(f"check the {sensor} sensor, cabling and data pipeline")
             uncertainties.append(f"The {sensor} signal may be frozen; do not rely on it.")
             actions.append(
                 ProposedAction(
                     action_type="check_sensor",
                     description=f"Check the {sensor} sensor, cabling and data pipeline; the "
-                    "signal has stopped varying.",
+                    "signal varies less than normal.",
                     urgency="next_stop",
                     evidence_ids=["ANO-1", *docs],
                 )
             )
 
     @staticmethod
-    def _summary(machine_id: str, risk: str, actions: list[ProposedAction]) -> str:
-        kinds = sorted({a.action_type.replace("_", " ") for a in actions})
-        return (
-            f"{machine_id}: risk {risk}. Proposed: {', '.join(kinds)}. "
-            "All operational actions need approval from the maintenance lead."
+    def _summary(
+        machine_id: str, problems: list[str], steps: list[str], anomaly: Evidence | None
+    ) -> str:
+        if problems:
+            sentences = [f"On {machine_id}, {problems[0]}.", *map(_sentence, problems[1:2])]
+            if len(problems) > 2:
+                sentences.append("The findings list further problems.")
+        elif anomaly is None:
+            sentences = [
+                f"The latest reading from {machine_id} raised no warning, but this sensor-only "
+                "check does not look for anomalies."
+            ]
+        elif not anomaly.content.get("available", True):
+            sentences = [
+                f"No check raised a warning for {machine_id}, but the anomaly monitor was not "
+                "available."
+            ]
+        else:
+            sentences = [
+                f"No problem detected on {machine_id}: the anomaly monitor shows no active alarm "
+                "and no other check raised a warning.",
+                "This does not rule out a fault.",
+            ]
+        if not steps:  # only continue_monitoring, which needs no approval
+            return " ".join([*sentences, "Proposed action: keep monitoring."])
+        plural = len(steps) > 1
+        return " ".join(
+            [
+                *sentences,
+                f"Proposed action{'s' if plural else ''}: {'; '.join(steps)}.",
+                f"A maintenance lead must approve {'these actions' if plural else 'this action'} "
+                "first.",
+            ]
         )
 
 

@@ -17,7 +17,7 @@ SpindleSage connects to machines **read-only**. Gateways collect telemetry and s
 | OPC UA simulator | Variables are never made writable, so a client write is refused by the server (`BadUserAccessDenied`). A test tries this. |
 | MQTT bridge | Subscribe-only. A test fails if `integrations/mqtt/bridge.py` ever calls `publish`. |
 | MQTT publisher | The only publisher, used to replay simulated data. `guard_topic()` refuses any topic that is not `.../telemetry`. |
-| API | The `ingest` role can only call `POST /telemetry`. The API has no machine-control endpoint. |
+| API | The `ingest` role can only send telemetry, camera status and leak alerts. The API has no machine-control endpoint. |
 
 ## MQTT
 

@@ -99,6 +99,8 @@ spindlesage/
 
 ## Getting started (development)
 
+Quick demo, once the dashboard is built: `uv run python scripts/demo.py` ([walkthrough](docs/demo.md)).
+
 Requires [uv](https://docs.astral.sh/uv/) and Python 3.12+.
 
 ```bash
@@ -234,6 +236,10 @@ uv run python -m apps.api --demo-scenario spindle_overheat
 ```
 
 For development with hot reload, run the API on port 8000 and `npm run dev` in `apps/dashboard` (port 5173 proxies `/api` to the API). Sign in with an API key; it is kept only for the browser tab.
+
+## Sound check and camera leak alerts (experimental)
+
+Record a machine and have Claude, OpenAI or a compatible model interpret its measurements, or watch a CCTV camera for spreading leaks. Setup and limits: [docs/sound-and-camera.md](docs/sound-and-camera.md).
 
 ## Machine connectivity: MQTT and OPC UA (read-only)
 

@@ -189,6 +189,62 @@ export interface Health {
   machine_control: string;
 }
 
+export interface Measurements {
+  duration_s: number;
+  sample_rate_hz: number;
+  level_dbfs: number;
+  crest_factor: number;
+  kurtosis: number;
+  spectral_centroid_hz: number;
+  strongest_tones: { frequency_hz: number; level_db: number }[];
+  warnings: string[];
+}
+
+export interface AcousticProvider {
+  id: string;
+  label: string;
+  unavailable: string | null;
+}
+
+export interface AcousticResult {
+  model: string | null;
+  measurements: Measurements;
+  reference: Measurements | null;
+  spectrogram: string;
+  assessment: {
+    assessment: "no_clear_anomaly" | "possible_anomaly" | "inconclusive";
+    confidence: string;
+    summary: string;
+    observations: { statement: string; measurements: string[] }[];
+    possible_causes: string[];
+    suggested_checks: string[];
+    limitations: string[];
+  } | null;
+  error: string | null;
+}
+
+export interface LeakAlert {
+  id: string;
+  machine_id: string;
+  created_utc: string;
+  updated_utc: string;
+  severity: "emergency" | "warning";
+  area_percent: number;
+  seconds_visible: number;
+  simulated: boolean;
+  status: "open" | "acknowledged";
+  acknowledged_by: string | null;
+  acknowledged_utc: string | null;
+  note: string | null;
+}
+
+export type CameraState = "learning" | "clear" | "changed" | "alert" | "view_blocked" | "no_video" | "offline";
+
+export interface LeakOverview {
+  alerts: LeakAlert[];
+  cameras: { machine_id: string; state: CameraState; simulated: boolean; last_seen_utc: string }[];
+}
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -249,6 +305,18 @@ export class ApiClient {
     this.request<Approval[]>("GET", `/approvals${status ? `?status=${status}` : ""}`);
   decide = (id: string, verb: "approve" | "reject" | "complete", note?: string) =>
     this.request<Approval>("POST", `/approvals/${encodeURIComponent(id)}/${verb}`, { note: note || null });
+  acousticProviders = () => this.request<AcousticProvider[]>("GET", "/acoustic/providers");
+  analyseSound = (id: string, recording: string, reference: string | null, provider: string) =>
+    this.request<AcousticResult>("POST", `/machines/${encodeURIComponent(id)}/acoustic`, {
+      recording,
+      reference,
+      provider,
+    });
+  leakAlerts = () => this.request<LeakOverview>("GET", "/leak-alerts");
+  leakSnapshot = (id: string) =>
+    this.request<{ jpeg: string }>("GET", `/leak-alerts/${encodeURIComponent(id)}/snapshot`);
+  acknowledgeLeak = (id: string, note: string) =>
+    this.request<LeakAlert>("POST", `/leak-alerts/${encodeURIComponent(id)}/acknowledge`, { note: note || null });
   audit = (limit = 200) => this.request<AuditEvent[]>("GET", `/audit?limit=${limit}`);
   verifyAudit = () => this.request<ChainCheck>("GET", "/audit/verify");
 }
