@@ -691,9 +691,16 @@ class TestFourEyes:
     def test_and_the_other_way_round(self, linked, idp):
         browser = linked()
         sign_in(browser, idp, person("sub-carol", groups=["SS-Leads"]))
-        approval = recommend(browser, csrf(browser))["approvals"][0]["id"]
-        own = browser.post(f"/approvals/{approval}/approve", headers={"X-API-Key": "k-carol"})
-        assert own.status_code == 403
+        me = browser.get("/me").json()
+        assert (me["user_id"], me["auth"]) == ("carol", "sso")
+        request = recommend(browser, csrf(browser))["approvals"][0]
+        assert request["requested_by"] == "carol"
+        own = browser.post(f"/approvals/{request['id']}/approve", headers={"X-API-Key": "k-carol"})
+        assert own.status_code == 403 and "Four-eyes" in own.json()["detail"]
+
+        # The refusal is the four-eyes rule, not something else: another lead's key works.
+        dave = browser.post(f"/approvals/{request['id']}/approve", headers={"X-API-Key": "k-dave"})
+        assert dave.json()["status"] == "approved" and dave.json()["decided_by"] == "dave"
 
     def test_matched_on_subject_not_name_or_email(self, client, idp, services):
         sign_in(client, idp, person("sub-x", groups=["SS-Leads"], name="A", email="a@x.test"))
@@ -747,10 +754,31 @@ class TestPeopleKeysOff:
         for key in ("k-alice", "k-carol"):
             response = strict.get("/me", headers={"X-API-Key": key})
             assert response.status_code == 401 and "company account" in response.json()["detail"]
+            # Writes too, not only reads.
+            write = strict.post("/machines/cnc-sim-01/recommendations",
+                                headers={"X-API-Key": key}, json={"mode": "full"})  # fmt: skip
+            assert write.status_code == 401
         assert strict.get("/me", headers={"X-API-Key": "k-wall"}).json()["role"] == "viewer"
         ingest = strict.post("/machines/cnc-sim-01/camera", headers={"X-API-Key": "k-ingest"},
                              json={"state": "clear"})  # fmt: skip
         assert ingest.status_code == 200
+
+    def test_admin_and_linked_people_keys_are_off_too(self, services, idp):
+        registry = ApiKeyRegistry(
+            [
+                ApiKeyEntry(hash_key("k-admin"), "root", Role.ADMIN),
+                ApiKeyEntry(hash_key("k-carol"), "carol", Role.MAINTENANCE_LEAD, None, "sub-c"),
+                ApiKeyEntry(hash_key("k-wall"), "wall-1", Role.VIEWER),
+            ]
+        )
+        strict = make_client(services, idp, keys=registry,
+                             settings=oidc_settings(key_signin_for_people=False))  # fmt: skip
+        for key in ("k-admin", "k-carol"):
+            assert strict.get("/me", headers={"X-API-Key": key}).status_code == 401
+        assert strict.get("/me", headers={"X-API-Key": "k-wall"}).status_code == 200
+        # The linked person still gets in, through the company, as the same user.
+        sign_in(strict, idp, person("sub-c", groups=["SS-Leads"]))
+        assert strict.get("/me").json()["user_id"] == "carol"
 
     def test_people_sign_in_through_the_company(self, strict, idp):
         sign_in(strict, idp, person("sub-l", groups=["SS-Leads"]))
