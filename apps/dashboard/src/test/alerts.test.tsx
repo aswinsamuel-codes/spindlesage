@@ -118,7 +118,7 @@ describe("LeakAlerts", () => {
     const acknowledgeLeak = vi.fn().mockResolvedValue({});
     show({ leakAlerts, leakSnapshot, acknowledgeLeak }, <LeakAlerts />);
     expect(await screen.findByRole("alert")).toHaveTextContent("Emergency: possible leak at cnc-sim-01");
-    expect(screen.getByText("Simulated camera, not a real leak")).toBeInTheDocument();
+    expect(screen.getByText("Simulated or recorded video, not live")).toBeInTheDocument();
     await userEvent.type(screen.getByLabelText("What did you find?"), "coolant");
     await userEvent.click(screen.getByRole("button", { name: "Someone has checked it" }));
     expect(acknowledgeLeak).toHaveBeenCalledWith("l1", "coolant");
@@ -126,10 +126,16 @@ describe("LeakAlerts", () => {
   });
 
   it("says when a camera is not watching, and hides the button from viewers", async () => {
-    const cameras = [{ machine_id: "cnc-sim-02", state: "offline", simulated: false, last_seen_utc: "" }];
-    const leakAlerts = vi.fn().mockResolvedValue({ alerts: [LEAK], cameras });
+    const cameras = [
+      { machine_id: "cnc-sim-02", state: "offline", simulated: false, last_seen_utc: "", state_since_utc: "", learned_utc: null },
+    ];
+    const leakAlerts = vi.fn().mockResolvedValue({ notice: "Experimental.", alerts: [LEAK], cameras });
     show({ leakAlerts, leakSnapshot }, <LeakAlerts />, { ...TECH, permissions: ["read"] });
-    expect(await screen.findByText(/Not watching for leaks/)).toHaveTextContent("offline");
-    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    expect(await screen.findByText(/Leaks are NOT being watched/)).toHaveTextContent("Offline, not watching");
+    // Viewers may turn the alarm sound on, but may not acknowledge or open pictures.
+    for (const name of ["Someone has checked it", "Latest picture", "First picture"]) {
+      expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+    }
+    expect(screen.queryByLabelText("What did you find?")).not.toBeInTheDocument();
   });
 });

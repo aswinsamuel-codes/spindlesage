@@ -6,7 +6,8 @@
 Every run gets a new temporary database and two throwaway users, because the
 person who asks for a recommendation may not approve it. Ctrl+C stops the
 server and deletes the database. Settings are built here, not read from
-SPINDLESAGE_* variables, so a demo never touches real data or the paid engine.
+SPINDLESAGE_* variables, so a demo never touches real data, calls a paid AI or
+sends a phone alert.
 """
 
 from __future__ import annotations
@@ -111,8 +112,8 @@ def print_instructions(port: int, scenario: str, keys: dict[str, str]) -> None:
         "  4. Open 'Approvals' and approve the request as carol.\n"
         "  5. Open 'Audit trail' to see who asked, who approved, and that the chain is intact.\n"
     )
-    if scenario in ("healthy", "speed_drift"):
-        print(f"Note: {scenario} may produce no approval request, so step 4 can be empty.\n")
+    if scenario == "healthy":
+        print("Note: a healthy machine produces no approval request, so step 4 is empty.\n")
     print("Press Ctrl+C to stop and delete the demo data.", flush=True)
 
 
@@ -128,7 +129,7 @@ def serve(scenario: str, port: int, sock: socket.socket, data_dir: Path) -> None
     try:
         registry, keys = create_demo_keys()
         config = uvicorn.Config(
-            create_app(settings, services, registry),
+            create_app(settings, services, registry, analysts={}),
             log_level="warning",  # keeps the instructions on screen
             timeout_graceful_shutdown=3,
         )

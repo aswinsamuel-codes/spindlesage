@@ -9,23 +9,35 @@ those writes an audit record.
 # No "from __future__ import annotations" in this module: FastAPI must resolve
 # the dependency aliases defined inside create_app() when routes are declared.
 
+import asyncio
 import base64
-import binascii
 import hashlib
+import logging
+from collections.abc import Callable
+from contextlib import asynccontextmanager, suppress
+from datetime import UTC
 from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, field_validator
 
 from apps.api.auth import ApiKeyRegistry
-from apps.api.security import FailedAuthThrottle, SecurityMiddleware
+from apps.api.security import (
+    BodyLimitMiddleware,
+    FailedAuthThrottle,
+    RateLimit,
+    SecurityMiddleware,
+)
 from apps.api.services import Services, build_services
 from apps.api.settings import Settings
+from apps.api.telegram import TelegramSender
 from core.event_engine.approvals import ApprovalError
 from core.event_engine.leaks import LeakAlertService
+from core.event_engine.notifications import Outbox
 from core.event_engine.roles import Permission, Principal
 from core.telemetry.schema import CncTelemetryReading
 from intelligence.acoustic.analysts import (
@@ -39,8 +51,18 @@ from intelligence.acoustic.features import AudioError, measure, read_wav, spectr
 from intelligence.agent.agent import OperationsAgent
 from intelligence.agent.tools import AgentContext
 
-API_VERSION = "0.1.0"
+log = logging.getLogger("spindlesage.api")
+
+API_VERSION = "0.2.0"
 MIN_READINGS_FOR_AGENT = 10
+EXPERIMENTAL_NOTICE = "Experimental. Not validated on real machines. Not a safety device."
+RESEARCH_NOTICE = (
+    "Research build. Built-in demo data is simulated and models are trained on synthetic data. "
+    "Not validated on real machines. SpindleSage only recommends; it never controls machines."
+)
+SOUND_PROVIDERS = {"claude": "Claude", "openai": "OpenAI or compatible"}
+SOUND_PER_MINUTE = 10  # per user
+SNAPSHOT_EXPIRY_EVERY_S = 24 * 3600
 DASHBOARD_DIST = Path(__file__).resolve().parents[1] / "dashboard" / "dist"
 
 
@@ -67,14 +89,30 @@ class AcousticRequest(BaseModel):
 class CameraHeartbeat(BaseModel):
     state: Literal["learning", "clear", "changed", "alert", "view_blocked", "no_video"]
     simulated: bool = False
+    learned_utc: AwareDatetime | None = None  # when the watcher learned the dry floor
+
+    @field_validator("learned_utc")
+    @classmethod
+    def _to_utc(cls, value: AwareDatetime | None) -> AwareDatetime | None:
+        try:
+            return value.astimezone(UTC) if value else None
+        except OverflowError:
+            raise ValueError("the date is out of range") from None
 
 
 class LeakReport(BaseModel):
     severity: Literal["emergency", "warning"]
-    area_percent: float = Field(ge=0, le=100)
-    seconds_visible: float = Field(ge=0)
+    area_percent: float = Field(ge=0, le=100, allow_inf_nan=False)
+    seconds_visible: float = Field(ge=0, allow_inf_nan=False)
     simulated: bool = False
     snapshot: str = Field(min_length=1, max_length=600_000)  # base64 JPEG
+
+
+def decode_base64(text: str, what: str) -> bytes:
+    try:
+        return base64.b64decode(text, validate=True)
+    except ValueError as exc:  # also raised for characters that are not ASCII
+        raise HTTPException(status_code=422, detail=f"The {what} is not valid base64") from exc
 
 
 def create_app(
@@ -84,29 +122,75 @@ def create_app(
     dashboard_dir: Path | None = None,
     throttle: FailedAuthThrottle | None = None,
     analysts: dict[str, AcousticAnalyst] | None = None,
+    send_alert: Callable[[str], None] | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     services = services or build_services(settings)
     keys = keys if keys is not None else ApiKeyRegistry.from_file(settings.api_keys_file)
-    analysts = analysts if analysts is not None else default_analysts()
-    leaks = LeakAlertService(services.store, clock=services.approvals.clock)
+    if analysts is None:
+        analysts = default_analysts(settings.sound_providers)
+    if send_alert is None and settings.telegram_bot_token:
+        send_alert = TelegramSender(settings.telegram_bot_token, settings.telegram_chat_id)
+    clock = services.approvals.clock
+    outbox = Outbox(services.store, send_alert, clock, settings.alert_repeat_min)
+    services.approvals.outbox = outbox
+    leaks = LeakAlertService(services.store, clock, outbox)
+    sound_limit = RateLimit(SOUND_PER_MINUTE, 60)
+    sound_ai_limit = RateLimit(settings.sound_ai_per_hour, 3600)
+    alert_test_limit = RateLimit(3, 600)
+
+    if unbound := keys.unbound_ingest_users():
+        log.warning(
+            "These ingest keys can report for any machine: %s. Reissue them with --machine",
+            ", ".join(unbound),
+        )
+
+    async def expire_snapshots_daily() -> None:
+        while True:
+            await asyncio.sleep(SNAPSHOT_EXPIRY_EVERY_S)
+            try:
+                await asyncio.to_thread(leaks.expire_snapshots, settings.snapshot_days)
+            except Exception:
+                log.exception("Could not delete old leak pictures; will try again tomorrow")
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        leaks.expire_snapshots(settings.snapshot_days)
+        expiry = asyncio.create_task(expire_snapshots_daily())
+        outbox.start()
+        try:
+            yield
+        finally:
+            expiry.cancel()
+            with suppress(asyncio.CancelledError):
+                await expiry
+            await asyncio.to_thread(outbox.stop)
+            services.store.close()
 
     docs = settings.expose_docs
     app = FastAPI(
         title="SpindleSage API",
         version=API_VERSION,
         description="Evidence-grounded maintenance recommendations with human approval. "
-        "All data in this research build is simulated or from synthetic benchmarks.",
+        + RESEARCH_NOTICE,
+        lifespan=lifespan,
         docs_url="/docs" if docs else None,
         redoc_url="/redoc" if docs else None,
         openapi_url="/openapi.json" if docs else None,
     )
     app.state.services = services
+    app.add_middleware(BodyLimitMiddleware)  # inside the next one, which adds the headers
     app.add_middleware(SecurityMiddleware, throttle=throttle or FailedAuthThrottle())
 
     @app.exception_handler(ApprovalError)
     async def approval_error(_: Request, exc: ApprovalError) -> JSONResponse:
         return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+        # Without the input: it can be large, private, or a number JSON cannot express.
+        detail = [{k: e[k] for k in ("type", "loc", "msg")} for e in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": detail})
 
     def current_principal(
         x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
@@ -116,12 +200,13 @@ def create_app(
             raise HTTPException(status_code=401, detail="Missing or invalid API key")
         return principal
 
-    def require(permission: Permission):
+    def require(*any_of: Permission):
         def dependency(principal: Annotated[Principal, Depends(current_principal)]) -> Principal:
-            if not principal.can(permission):
+            if not any(principal.can(permission) for permission in any_of):
+                names = " or ".join(permission.value for permission in any_of)
                 raise HTTPException(
                     status_code=403,
-                    detail=f"Role {principal.role} lacks permission {permission.value}",
+                    detail=f"Role {principal.role} lacks permission {names}",
                 )
             return principal
 
@@ -146,7 +231,7 @@ def create_app(
             "status": "ok",
             "version": API_VERSION,
             "engine": services.engine.name,
-            "data_nature": "synthetic",
+            "data_nature": services.buffer.data_nature(),
             "demo_scenario": services.demo_scenario,
             "anomaly_monitor_calibration": services.monitor_calibration,
             "failure_risk_model": "loaded" if services.risk_model else "not loaded",
@@ -174,9 +259,7 @@ def create_app(
                     **services.registry.get(machine_id).model_dump(mode="json"),
                     "readings_buffered": services.buffer.count(machine_id),
                     "last_reading_utc": latest[0].timestamp.isoformat() if latest else None,
-                    "pending_approvals": len(
-                        services.store.list_approvals(status="pending", machine_id=machine_id)
-                    ),
+                    "pending_approvals": services.approvals.count_pending(machine_id),
                 }
             )
         return out
@@ -197,7 +280,7 @@ def create_app(
         readings = services.buffer.latest(machine_id, limit)
         return {
             "machine_id": machine_id,
-            "data_nature": "synthetic",
+            "data_nature": services.buffer.data_nature(machine_id),
             "readings": [r.model_dump(mode="json") for r in readings],
         }
 
@@ -207,27 +290,34 @@ def create_app(
         latest = services.buffer.latest(machine_id, 1)
         anomaly = None
         if len(frame) >= MIN_READINGS_FOR_AGENT:
-            anomaly = services.monitor.assess(frame).to_dict()
+            machine = services.registry.get(machine_id)
+            anomaly = services.monitor.assess(
+                frame, command_includes_override=machine.command_includes_override
+            ).to_dict()
         return {
             "machine_id": machine_id,
             "latest_reading": latest[0].model_dump(mode="json") if latest else None,
             "anomaly": anomaly,
-            "pending_approvals": len(
-                services.store.list_approvals(status="pending", machine_id=machine_id)
-            ),
+            "pending_approvals": services.approvals.count_pending(machine_id),
         }
 
     @app.post("/telemetry", status_code=202)
     def ingest(
         batch: TelemetryBatch,
-        _: Annotated[Principal, Depends(require(Permission.INGEST_TELEMETRY))],
+        principal: Annotated[Principal, Depends(require(Permission.INGEST_TELEMETRY))],
     ) -> dict:
         accepted, rejected, warnings = 0, [], 0
         for reading in batch.readings:
-            if reading.machine_id not in services.registry.machine_ids():
+            if not principal.may_report_for(reading.machine_id):
+                refused = "machine_not_allowed"
+            elif reading.machine_id not in services.registry.machine_ids():
+                refused = "unknown_machine"
+            else:
+                refused = None
+            if refused:
                 rejected.append(
                     {"machine_id": reading.machine_id, "timestamp": reading.timestamp.isoformat(),
-                     "issues": [{"rule": "unknown_machine", "severity": "error"}]}
+                     "issues": [{"rule": refused, "severity": "error"}]}
                 )  # fmt: skip
                 continue
             outcome = services.buffer.add(reading)
@@ -272,7 +362,10 @@ def create_app(
         )
         result = OperationsAgent(context, services.engine).run(machine_id, mode)
         recommendation_id, approvals = services.approvals.record_recommendation(
-            result, principal, mode
+            result,
+            principal,
+            mode,
+            simulated=services.buffer.data_nature(machine_id) == "synthetic",
         )
         return {
             "recommendation_id": recommendation_id,
@@ -315,10 +408,17 @@ def create_app(
     def acoustic_providers(_: Reader) -> list[dict]:
         # Claude can sign in without an environment variable, so problems with its
         # credentials only show up when it is called.
-        return [
-            {"id": "claude", "label": "Claude", "unavailable": None},
-            {"id": "openai", "label": "OpenAI or compatible", "unavailable": openai_unavailable()},
-        ]
+        out = []
+        for name, label in SOUND_PROVIDERS.items():
+            problems = [] if name in analysts else [sound_provider_off(name)]
+            if name == "openai" and (missing := openai_unavailable()):
+                problems.append(missing)
+            out.append({"id": name, "label": label, "unavailable": ". ".join(problems) or None})
+        return out
+
+    def sound_provider_off(name: str) -> str:
+        label = SOUND_PROVIDERS[name]
+        return f"{label} is off. To turn it on, add {name} to SPINDLESAGE_SOUND_PROVIDERS"
 
     @app.post("/machines/{machine_id}/acoustic")
     def analyse_sound(
@@ -326,22 +426,33 @@ def create_app(
         principal: Annotated[Principal, Depends(require(Permission.REQUEST_RECOMMENDATION))],
         body: AcousticRequest,
     ) -> dict:
+        if not sound_limit.allow(principal.user_id):
+            raise HTTPException(
+                status_code=429,
+                detail=f"At most {SOUND_PER_MINUTE} sound checks a minute; wait a moment",
+            )
+
         def load(encoded: str) -> tuple[bytes, dict, bytes]:
-            data = base64.b64decode(encoded, validate=True)
+            data = decode_base64(encoded, "recording")
             clip = read_wav(data)
             return data, measure(clip), spectrogram_png(clip)
 
         try:
             data, measurements, picture = load(body.recording)
             reference = load(body.reference) if body.reference else None
-        except (AudioError, binascii.Error) as exc:
-            detail = (
-                str(exc) if isinstance(exc, AudioError) else "The recording is not valid base64"
-            )
-            raise HTTPException(status_code=422, detail=detail) from exc
+        except AudioError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-        assessment, error, analyst = None, None, analysts.get(body.provider)
+        assessment, usage, error, analyst = None, None, None, analysts.get(body.provider)
+        if analyst is None and body.provider != "none":
+            error = sound_provider_off(body.provider)
         if analyst is not None:
+            if not sound_ai_limit.allow():
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"The server's limit of {settings.sound_ai_per_hour} AI sound checks "
+                    "an hour is used up. Measurements without AI still work",
+                )
             machine = services.registry.get(machine_id)
             item = AcousticInput(
                 machine=machine.model,
@@ -351,9 +462,10 @@ def create_app(
                 reference_spectrogram=reference[2] if reference else None,
             )
             try:
-                assessment = analyst.assess(item).model_dump()
+                reply = analyst.assess(item)
+                assessment, usage = reply.assessment.model_dump(), reply.usage
             except AnalystError as exc:
-                error = str(exc)
+                error, usage = str(exc), exc.usage
 
         with services.store.transaction() as conn:
             services.store.append_audit(
@@ -371,10 +483,12 @@ def create_app(
                     "had_reference": reference is not None,
                     "assessment": assessment["assessment"] if assessment else None,
                     "confidence": assessment["confidence"] if assessment else None,
+                    "usage": usage,
                     "error": error,
                 },
             )
         return {
+            "notice": EXPERIMENTAL_NOTICE,
             "machine_id": machine_id,
             "provider": body.provider,
             "model": analyst.model if analyst is not None else None,
@@ -382,25 +496,39 @@ def create_app(
             "reference": reference[1] if reference else None,
             "spectrogram": base64.standard_b64encode(picture).decode("ascii"),
             "assessment": assessment,
+            "usage": usage,
             "error": error,
         }
 
     # -- camera leak alerts ---------------------------------------------------------------
     # Alerts tell people. There is no endpoint that stops a machine or closes a valve.
 
-    CameraGateway = Annotated[Principal, Depends(require(Permission.INGEST_TELEMETRY))]
+    def camera_gateway(
+        machine_id: Machine,
+        principal: Annotated[Principal, Depends(require(Permission.INGEST_TELEMETRY))],
+    ) -> Principal:
+        if not principal.may_report_for(machine_id):
+            raise HTTPException(status_code=403, detail="This key may not report for this machine")
+        return principal
+
+    CameraGateway = Annotated[Principal, Depends(camera_gateway)]
+    AlertManager = Annotated[Principal, Depends(require(Permission.MANAGE_ALERTS))]
+    # The pictures can show people, so only those who check the floor: technicians and leads.
+    PictureViewer = Annotated[Principal, Depends(require(Permission.COMPLETE_ACTION))]
 
     @app.post("/machines/{machine_id}/camera")
     def camera_heartbeat(machine_id: Machine, _: CameraGateway, body: CameraHeartbeat) -> dict:
-        leaks.camera_seen(machine_id, body.state, body.simulated)
+        leaks.camera_seen(machine_id, body.state, body.simulated, body.learned_utc)
+        return {"ok": True}
+
+    @app.post("/machines/{machine_id}/camera/retire")
+    def retire_camera(machine_id: Machine, principal: AlertManager) -> dict:
+        leaks.retire_camera(machine_id, principal)
         return {"ok": True}
 
     @app.post("/machines/{machine_id}/leak-alerts", status_code=201)
     def report_leak(machine_id: Machine, principal: CameraGateway, body: LeakReport) -> dict:
-        try:
-            picture = base64.b64decode(body.snapshot, validate=True)
-        except binascii.Error:
-            picture = b""
+        picture = decode_base64(body.snapshot, "snapshot")
         if not picture.startswith(b"\xff\xd8\xff"):
             raise HTTPException(status_code=422, detail="The snapshot must be a base64 JPEG")
         return leaks.report(
@@ -415,11 +543,17 @@ def create_app(
 
     @app.get("/leak-alerts")
     def leak_alerts(_: Reader) -> dict:
-        return {"alerts": services.store.list_leak_alerts(), "cameras": leaks.cameras()}
+        return {
+            "notice": EXPERIMENTAL_NOTICE,
+            "alerts": services.store.list_leak_alerts(),
+            "cameras": leaks.cameras(),
+        }
 
     @app.get("/leak-alerts/{alert_id}/snapshot")
-    def leak_snapshot(alert_id: str, _: Reader) -> dict:
-        picture = services.store.leak_snapshot(alert_id)
+    def leak_snapshot(
+        alert_id: str, _: PictureViewer, which: Literal["latest", "first"] = "latest"
+    ) -> dict:
+        picture = services.store.leak_snapshot(alert_id, first=which == "first")
         if picture is None:
             raise HTTPException(status_code=404, detail="No picture for this alert")
         return {"jpeg": base64.standard_b64encode(picture).decode("ascii")}
@@ -431,6 +565,34 @@ def create_app(
         body: DecisionRequest,
     ) -> dict:
         return leaks.acknowledge(alert_id, principal, body.note)
+
+    # -- phone alerts -----------------------------------------------------------------
+    # Send only. Nothing is read from Telegram, so nobody can approve or acknowledge there.
+
+    @app.get("/notifications/status")
+    def notification_status(_: Reader) -> dict:
+        return outbox.status()
+
+    @app.post("/notifications/test", status_code=202)
+    def test_notification(principal: AlertManager) -> dict:
+        if not outbox.enabled:
+            raise HTTPException(status_code=409, detail="Phone alerts are off on this server")
+        if not alert_test_limit.allow():
+            raise HTTPException(status_code=429, detail="At most 3 test messages in 10 minutes")
+        with services.store.transaction() as conn:
+            now = clock()
+            outbox.enqueue_test(conn, now)
+            services.store.append_audit(
+                conn,
+                ts_utc=now.isoformat(),
+                actor=principal.user_id,
+                actor_role=principal.role.value,
+                action="notification.test_requested",
+                subject_type="notification",
+                subject_id="test",
+                details={"channel": "telegram"},
+            )
+        return {"status": "queued"}
 
     # -- approvals ------------------------------------------------------------------
 
@@ -482,8 +644,9 @@ def create_app(
         subject_id: str | None = None,
         limit: Annotated[int, Query(ge=1, le=1000)] = 100,
         offset: Annotated[int, Query(ge=0)] = 0,
+        order: Literal["asc", "desc"] = "asc",
     ) -> list[dict]:
-        return services.store.audit_events(subject_id, limit, offset)
+        return services.store.audit_events(subject_id, limit, offset, order == "desc")
 
     @app.get("/audit/verify")
     def verify_audit(_: Annotated[Principal, Depends(require(Permission.READ_AUDIT))]) -> dict:

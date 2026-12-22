@@ -6,10 +6,12 @@ import pytest
 
 MODULES = [
     "apps.api",
+    "apps.api.telegram",
     "core.ingestion",
     "core.telemetry",
     "core.machine_registry",
     "core.event_engine",
+    "core.event_engine.notifications",
     "intelligence.predictive",
     "intelligence.anomaly",
     "intelligence.agent",

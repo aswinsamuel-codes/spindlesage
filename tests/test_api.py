@@ -1,15 +1,18 @@
 """API and approval-workflow tests (hypothesis H4: unauthorized actions are blocked)."""
 
+import base64
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 
 from apps.api.app import create_app
 from apps.api.auth import ApiKeyRegistry, hash_key
 from apps.api.keys import main as keys_main
+from apps.api.security import MAX_BODY_BYTES, BodyLimitMiddleware, RateLimit
 from apps.api.services import build_services
 from apps.api.settings import Settings
 from core.event_engine.approvals import (
@@ -492,3 +495,233 @@ class TestHardening:
         test_client = TestClient(app)
         assert test_client.get("/docs").status_code == 404
         assert test_client.get("/openapi.json").status_code == 404
+
+
+READING = {
+    "machine_id": "cnc-sim-02", "timestamp": "2026-11-20T09:00:00+00:00",
+    "product_type": "M", "air_temperature_k": 300, "process_temperature_k": 310,
+    "rotational_speed_rpm": 1500, "torque_nm": 40, "tool_wear_min": 10,
+}  # fmt: skip
+LEAK = {
+    "severity": "warning",
+    "area_percent": 1.5,
+    "seconds_visible": 12,
+    "snapshot": base64.b64encode(b"\xff\xd8\xff picture").decode(),
+}
+LEAK_URL = "/machines/cnc-sim-01/leak-alerts"
+
+
+class TestInputSafety:
+    def test_a_chunked_body_is_limited_too(self, client):
+        def chunks():
+            for _ in range(40):
+                yield b" " * 65536  # 2.5 MiB, sent without a Content-Length
+
+        response = client.post("/telemetry", headers=h("k-ingest"), content=chunks())
+        assert "content-length" not in response.request.headers
+        assert response.status_code == 413
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+    def test_reading_stops_at_the_limit(self):
+        read, sent = [], []
+
+        async def receive():
+            read.append(1)
+            return {"type": "http.request", "body": b" " * 65536, "more_body": True}
+
+        async def send(message):
+            sent.append(message)
+
+        async def app(*_):
+            pytest.fail("the app was called")
+
+        anyio.run(BodyLimitMiddleware(app), {"type": "http"}, receive, send)
+        assert sent[0]["status"] == 413
+        assert len(read) == MAX_BODY_BYTES // 65536 + 1
+
+    @pytest.mark.parametrize("extra, status", [(0, 422), (1, 413)])
+    def test_exactly_the_limit_is_not_refused_for_its_size(self, client, extra, status):
+        def body():
+            yield b"{}".ljust(MAX_BODY_BYTES + extra)
+
+        response = client.post("/telemetry", headers=h("k-ingest"), content=body())
+        assert response.status_code == status
+
+    def test_a_client_that_leaves_early_causes_no_error(self, client):
+        sent = []
+
+        async def receive():
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "method": "POST", "path": "/telemetry", "headers": [],
+                 "query_string": b"", "client": None}  # fmt: skip
+        anyio.run(client.app, scope, receive, send)
+        assert sent[0]["status"] == 400
+
+    def test_text_that_is_not_ascii_is_not_base64(self, client):
+        leak = client.post(LEAK_URL, headers=h("k-ingest"), json={**LEAK, "snapshot": "\u00e9"})
+        assert leak.status_code == 422
+        sound = {"recording": "\u00e9"}
+        url = "/machines/cnc-sim-01/acoustic"
+        assert client.post(url, headers=h("k-alice"), json=sound).status_code == 422
+
+    @pytest.mark.parametrize("number", ["Infinity", "-Infinity", "NaN", "1e999"])
+    @pytest.mark.parametrize(
+        "url, body, field",
+        [
+            (LEAK_URL, LEAK, "seconds_visible"),
+            (LEAK_URL, LEAK, "area_percent"),
+            ("/telemetry", {"readings": [READING]}, "torque_nm"),
+        ],
+    )
+    def test_numbers_json_cannot_express_are_refused(self, client, url, body, field, number):
+        value = LEAK.get(field, READING.get(field))
+        text = json.dumps(body).replace(f'"{field}": {value}', f'"{field}": {number}')
+        assert number in text
+        headers = {**h("k-ingest"), "Content-Type": "application/json"}
+        response = client.post(url, headers=headers, content=text)
+        assert response.status_code == 422
+        (problem,) = response.json()["detail"]
+        assert set(problem) == {"type", "loc", "msg"} and field in problem["loc"]
+
+    def test_the_input_is_not_repeated(self, client):
+        response = client.post(
+            LEAK_URL, headers=h("k-ingest"), json={**LEAK, "severity": "PRIVATE"}
+        )
+        assert response.status_code == 422 and "PRIVATE" not in response.text
+
+
+class TestSoundLimits:
+    URL = "/machines/cnc-sim-01/acoustic"
+
+    @pytest.fixture
+    def sound(self, services, monkeypatch):
+        """An app with a counting fake provider; measuring is replaced to keep this fast."""
+        from intelligence.acoustic.analysts import AnalystError
+
+        monkeypatch.setattr("apps.api.app.read_wav", lambda data: None)
+        monkeypatch.setattr("apps.api.app.measure", lambda clip: {"crest_factor": 1.4})
+        monkeypatch.setattr("apps.api.app.spectrogram_png", lambda clip: b"png")
+        usage = {"served_model": "m", "input_tokens": 9, "output_tokens": 4}
+
+        class CutOff:
+            name, model, calls = "claude", "fake", 0
+
+            def assess(self, item):
+                self.calls += 1
+                raise AnalystError("Claude's reply was cut off", usage)
+
+        def build(analysts=None, **settings):
+            app = create_app(Settings(db_path=":memory:", ai4i_path=None, **settings), services,
+                             ApiKeyRegistry.from_plain_keys(KEYS), analysts=analysts)  # fmt: skip
+            test_client = TestClient(app)
+
+            def post(provider="none", key="k-alice"):
+                body = {"recording": "aGk=", "provider": provider}
+                return test_client.post(self.URL, headers=h(key), json=body)
+
+            return test_client, post
+
+        return build, CutOff(), usage
+
+    def test_a_provider_nobody_named_is_never_called(self, sound, monkeypatch):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+        monkeypatch.setattr(
+            "intelligence.acoustic.analysts.ClaudeAnalyst.assess", lambda *_: pytest.fail("called")
+        )
+        test_client, post = sound[0]()
+        body = post("claude").json()
+        assert "SPINDLESAGE_SOUND_PROVIDERS" in body["error"] and "off" in body["error"]
+        assert body["measurements"] and body["assessment"] is None and body["usage"] is None
+        assert "Not a safety device" in body["notice"]
+        listed = test_client.get("/acoustic/providers", headers=h("k-viewer")).json()
+        assert all("is off" in provider["unavailable"] for provider in listed)
+
+    def test_a_named_provider_is_offered(self, sound):
+        test_client, _ = sound[0](sound_providers=("claude",))
+        claude = test_client.get("/acoustic/providers", headers=h("k-viewer")).json()[0]
+        assert claude == {"id": "claude", "label": "Claude", "unavailable": None}
+
+    def test_a_failed_call_still_records_its_tokens(self, sound, services):
+        build, analyst, usage = sound
+        _, post = build({"claude": analyst})
+        assert post("claude").json()["usage"] == usage
+        (event,) = services.store.audit_events()
+        assert event["details"]["usage"] == usage and event["details"]["error"]
+
+    def test_ai_calls_are_limited_for_the_whole_server(self, sound):
+        build, analyst, _ = sound
+        _, post = build({"claude": analyst})
+        codes = [post("claude", key).status_code for key in ("k-alice", "k-bob") for _ in range(10)]
+        assert codes == [200] * 20
+        assert post("claude", "k-carol").status_code == 429 and analyst.calls == 20
+        assert post("none", "k-carol").status_code == 200
+
+    def test_each_user_has_a_limit_per_minute(self, sound):
+        build, analyst, _ = sound
+        _, post = build({"claude": analyst})
+        assert [post().status_code for _ in range(11)] == [200] * 10 + [429]
+        assert post("claude").status_code == 429 and analyst.calls == 0
+        assert post(key="k-bob").status_code == 200
+
+    def test_the_window_slides(self):
+        now = [0.0]
+        limit = RateLimit(2, 60, clock=lambda: now[0])
+        assert [limit.allow("a"), limit.allow("a"), limit.allow("a")] == [True, True, False]
+        now[0] = 60.0
+        assert limit.allow("a")
+
+
+class TestSmallFaults:
+    def test_only_live_pending_approvals_are_counted(self, client, clock):
+        recommend(client)
+        clock.now += timedelta(hours=5)
+        recommend(client)
+        clock.now += timedelta(hours=4)  # the first has expired, and nobody listed approvals
+        machine = client.get("/machines", headers=h("k-viewer")).json()[0]
+        status = client.get("/machines/cnc-sim-01/status", headers=h("k-viewer")).json()
+        assert machine["pending_approvals"] == status["pending_approvals"] == 1
+
+    def test_the_count_is_not_capped(self, client, services):
+        recommend(client)
+        with services.store.transaction() as conn:
+            row = services.store.list_approvals()[0]
+            for n in range(120):
+                copy = {**row, "id": f"copy-{n}", "evidence_ids": "[]"}
+                services.store.insert_approval(conn, copy)
+        status = client.get("/machines/cnc-sim-01/status", headers=h("k-viewer")).json()
+        assert status["pending_approvals"] == 121
+
+    def test_audit_order(self, client, services):
+        with services.store.transaction() as conn:
+            for n in range(600):
+                services.store.append_audit(
+                    conn, ts_utc="t", actor="a", actor_role="r", action="x",
+                    subject_type="s", subject_id=str(n), details={},
+                )  # fmt: skip
+        newest = client.get("/audit?order=desc&limit=500", headers=h("k-carol")).json()
+        assert newest[0]["seq"] == 600 and len(newest) == 500
+        assert client.get("/audit", headers=h("k-carol")).json()[0]["seq"] == 1
+        assert client.get("/audit?order=up", headers=h("k-carol")).status_code == 422
+
+    def test_data_nature_is_not_assumed(self, client, services, clock):
+        def natures():
+            url = "/machines/cnc-sim-02/telemetry"
+            machine = client.get(url, headers=h("k-viewer")).json()["data_nature"]
+            return client.get("/health").json()["data_nature"], machine
+
+        assert natures() == ("synthetic", "synthetic")
+        last = services.buffer.latest("cnc-sim-02", 1)[0].timestamp
+        newer = {**READING, "timestamp": (last + timedelta(seconds=30)).isoformat()}
+        body = client.post("/telemetry", headers=h("k-ingest"), json={"readings": [newer]}).json()
+        assert body["accepted"] == 1
+        assert natures() == ("unverified", "unverified")
+        services.buffer._data.clear()
+        assert natures() == ("none", "none")
+
+    def test_status_includes_the_speed_check(self, client):
+        status = client.get("/machines/cnc-sim-02/status", headers=h("k-viewer")).json()
+        assert status["anomaly"]["speed"]["status"] == "ok"

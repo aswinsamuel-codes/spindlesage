@@ -77,6 +77,33 @@ CREATE TABLE IF NOT EXISTS leak_alerts (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_one_open_leak ON leak_alerts (machine_id)
     WHERE status = 'open';
 
+CREATE TABLE IF NOT EXISTS camera_status (
+    machine_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    simulated INTEGER NOT NULL,
+    seen_utc TEXT NOT NULL,
+    state_since_utc TEXT NOT NULL,
+    learned_utc TEXT,
+    retired_utc TEXT
+);
+
+CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    dedupe_key TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    machine_id TEXT,
+    severity TEXT NOT NULL,
+    simulated INTEGER NOT NULL,
+    subject_id TEXT,
+    created_utc TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_utc TEXT NOT NULL,
+    sent_utc TEXT,
+    last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_notify_due ON notifications (status, next_attempt_utc);
+
 CREATE TABLE IF NOT EXISTS audit_events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id TEXT NOT NULL UNIQUE,
@@ -91,6 +118,9 @@ CREATE TABLE IF NOT EXISTS audit_events (
     hash TEXT NOT NULL
 );
 """
+
+# Added to leak_alerts after its first version; NULL in rows from before that.
+_LEAK_ALERT_COLUMNS = {"reported_by": "TEXT", "latest_snapshot": "BLOB"}
 
 _AUDIT_FIELDS = (
     "event_id",
@@ -136,11 +166,26 @@ class OperationsStore:
         self._conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
+        # Overwrite deleted pictures in the file instead of only unlinking them.
+        self._conn.execute("PRAGMA secure_delete = ON")
         self._lock = threading.RLock()
-        self._conn.executescript(_SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Bring any earlier database up to date. Running it again changes nothing."""
+        with self.transaction() as conn:
+            # Not executescript(), which would commit the transaction first.
+            for statement in _SCHEMA.split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+            present = {r["name"] for r in conn.execute("PRAGMA table_info(leak_alerts)")}
+            for name, kind in _LEAK_ALERT_COLUMNS.items():
+                if name not in present:
+                    conn.execute(f"ALTER TABLE leak_alerts ADD COLUMN {name} {kind}")
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -191,14 +236,18 @@ class OperationsStore:
         return record
 
     def audit_events(
-        self, subject_id: str | None = None, limit: int = 100, offset: int = 0
+        self,
+        subject_id: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        newest_first: bool = False,
     ) -> list[dict]:
         query = "SELECT * FROM audit_events"
         params: list = []
         if subject_id:
             query += " WHERE subject_id = ?"
             params.append(subject_id)
-        query += " ORDER BY seq LIMIT ? OFFSET ?"
+        query += f" ORDER BY seq {'DESC' if newest_first else 'ASC'} LIMIT ? OFFSET ?"
         params += [limit, offset]
         with self._lock:
             rows = self._conn.execute(query, params).fetchall()
@@ -312,25 +361,42 @@ class OperationsStore:
             rows = self._conn.execute(query, params).fetchall()
         return [_approval(r) for r in rows]
 
+    def count_pending_approvals(self, machine_id: str, now_utc: str) -> int:
+        """Pending requests that have not passed their expiry time."""
+        with self._lock:
+            return self._conn.execute(
+                "SELECT COUNT(*) FROM approvals"
+                " WHERE machine_id = ? AND status = 'pending' AND expires_utc > ?",
+                (machine_id, now_utc),
+            ).fetchone()[0]
+
     # -- leak alerts --------------------------------------------------------
 
     def save_leak_alert(
-        self, conn: sqlite3.Connection, alert: dict, snapshot: bytes | None = None
+        self,
+        conn: sqlite3.Connection,
+        alert: dict,
+        snapshot: bytes | None = None,
+        reported_by: str | None = None,
     ) -> None:
-        """Insert or update. Without a snapshot, the stored picture is kept."""
+        """Insert or update. The first picture is never replaced; a later one goes beside it.
+
+        reported_by is kept once set, so only an alert from an older version takes a new one.
+        """
         conn.execute(
             "INSERT INTO leak_alerts (id, machine_id, created_utc, updated_utc, severity,"
             " area_percent, seconds_visible, simulated, status, acknowledged_by,"
-            " acknowledged_utc, note, snapshot) VALUES (:id, :machine_id, :created_utc,"
-            " :updated_utc, :severity, :area_percent, :seconds_visible, :simulated, :status,"
-            " :acknowledged_by, :acknowledged_utc, :note, :snapshot)"
+            " acknowledged_utc, note, snapshot, reported_by) VALUES (:id, :machine_id,"
+            " :created_utc, :updated_utc, :severity, :area_percent, :seconds_visible, :simulated,"
+            " :status, :acknowledged_by, :acknowledged_utc, :note, :snapshot, :reported_by)"
             " ON CONFLICT (id) DO UPDATE SET updated_utc = excluded.updated_utc,"
             " severity = excluded.severity, area_percent = excluded.area_percent,"
             " seconds_visible = excluded.seconds_visible, simulated = excluded.simulated,"
             " status = excluded.status, acknowledged_by = excluded.acknowledged_by,"
             " acknowledged_utc = excluded.acknowledged_utc, note = excluded.note,"
-            " snapshot = COALESCE(excluded.snapshot, snapshot)",
-            {**alert, "snapshot": snapshot},
+            " latest_snapshot = COALESCE(excluded.snapshot, latest_snapshot),"
+            " reported_by = COALESCE(reported_by, excluded.reported_by)",
+            {**alert, "snapshot": snapshot, "reported_by": reported_by},
         )
 
     def _leak_alerts(self, where: str, params: tuple) -> list[dict]:
@@ -358,12 +424,53 @@ class OperationsStore:
             "ORDER BY status = 'open' DESC, created_utc DESC LIMIT ?", (limit,)
         )
 
-    def leak_snapshot(self, alert_id: str) -> bytes | None:
+    def leak_reporter(self, alert_id: str) -> str | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT snapshot FROM leak_alerts WHERE id = ?", (alert_id,)
+                "SELECT reported_by FROM leak_alerts WHERE id = ?", (alert_id,)
             ).fetchone()
-        return row["snapshot"] if row else None
+        return row["reported_by"] if row else None
+
+    def leak_snapshot(self, alert_id: str, first: bool = False) -> bytes | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT snapshot, COALESCE(latest_snapshot, snapshot) AS latest"
+                " FROM leak_alerts WHERE id = ?",
+                (alert_id,),
+            ).fetchone()
+        return row["snapshot" if first else "latest"] if row else None
+
+    def delete_leak_snapshots(self, conn: sqlite3.Connection, until_utc: str) -> list[dict]:
+        """Clear the pictures of alerts acknowledged at or before this time; keep the rows."""
+        rows = conn.execute(
+            "SELECT id, machine_id, acknowledged_utc FROM leak_alerts"
+            " WHERE status = 'acknowledged' AND acknowledged_utc <= ?"
+            " AND (snapshot IS NOT NULL OR latest_snapshot IS NOT NULL)",
+            (until_utc,),
+        ).fetchall()
+        conn.executemany(
+            "UPDATE leak_alerts SET snapshot = NULL, latest_snapshot = NULL WHERE id = ?",
+            [(r["id"],) for r in rows],
+        )
+        return [dict(r) for r in rows]
+
+    # -- cameras --------------------------------------------------------------
+
+    def save_camera(self, conn: sqlite3.Connection, camera: dict) -> None:
+        conn.execute(
+            "INSERT OR REPLACE INTO camera_status (machine_id, state, simulated, seen_utc,"
+            " state_since_utc, learned_utc, retired_utc) VALUES (:machine_id, :state, :simulated,"
+            " :seen_utc, :state_since_utc, :learned_utc, :retired_utc)",
+            camera,
+        )
+
+    def list_cameras(self) -> list[dict]:
+        """Cameras that are in use, not the retired ones."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM camera_status WHERE retired_utc IS NULL ORDER BY machine_id"
+            ).fetchall()
+        return [{**dict(r), "simulated": bool(r["simulated"])} for r in rows]
 
 
 def _recommendation(row: sqlite3.Row) -> dict:

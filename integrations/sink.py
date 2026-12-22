@@ -8,6 +8,7 @@ does not end up in shell history or process listings.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -43,6 +44,13 @@ def ingest_key_from_env() -> str:
     return key
 
 
+def _json_object(data: bytes) -> dict | None:
+    value = json.loads(data or b"null")
+    if value is not None and not isinstance(value, dict):
+        raise ValueError("expected a JSON object")
+    return value
+
+
 def urllib_post(base_url: str, api_key: str, timeout: float = 10.0) -> PostFn:
     if not base_url.startswith(("http://", "https://")):
         raise ValueError(f"API URL must start with http:// or https://, got {base_url!r}")
@@ -61,15 +69,21 @@ def urllib_post(base_url: str, api_key: str, timeout: float = 10.0) -> PostFn:
         try:
             # Scheme restricted to http(s) above.
             with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310
-                return response.status, json.loads(response.read() or b"null")
+                status, reply = response.status, response.read()
         except urllib.error.HTTPError as exc:
             try:
-                payload = json.loads(exc.read() or b"null")
-            except json.JSONDecodeError:
-                payload = None
-            return exc.code, payload
-        except (urllib.error.URLError, TimeoutError) as exc:
+                return exc.code, _json_object(exc.read())
+            except (OSError, http.client.HTTPException, ValueError):
+                return exc.code, None
+        except (OSError, http.client.HTTPException) as exc:  # URLError is an OSError
             raise SinkError(f"Cannot reach the API at {base_url}: {exc}", retryable=True) from exc
+        try:
+            return status, _json_object(reply)
+        except ValueError:
+            # For example a proxy's sign-in page: the API did not get the message.
+            raise SinkError(
+                f"The answer from {base_url} did not come from the SpindleSage API", retryable=True
+            ) from None
 
     return post
 
@@ -83,9 +97,9 @@ class ApiTelemetrySink:
         return cls(urllib_post(base_url, api_key))
 
     def send(self, readings: list[CncTelemetryReading]) -> dict:
-        status, payload = self._post(
-            "/telemetry", {"readings": [r.model_dump(mode="json") for r in readings]}
-        )
+        # Unset values are left out, so an older API that does not know them still accepts these.
+        batch = [r.model_dump(mode="json", exclude_none=True) for r in readings]
+        status, payload = self._post("/telemetry", {"readings": batch})
         if status in (401, 403):
             raise SinkError(f"API refused the ingest key (HTTP {status})", retryable=False)
         if status >= 500:

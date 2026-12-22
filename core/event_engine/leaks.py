@@ -9,12 +9,15 @@ from __future__ import annotations
 import hashlib
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
 from core.event_engine.approvals import ApprovalError
 from core.event_engine.roles import Principal
 from core.event_engine.store import OperationsStore
+
+if TYPE_CHECKING:
+    from core.event_engine.notifications import Outbox
 
 CAMERA_OFFLINE_S = 30.0
 
@@ -27,11 +30,31 @@ class LeakAlertClosed(ApprovalError):
     status_code = 409
 
 
-@dataclass(frozen=True)
-class CameraStatus:
-    state: str
-    simulated: bool
-    seen: datetime
+class CameraNotFound(ApprovalError):
+    status_code = 404
+
+
+def _silent(camera: dict, now: datetime) -> bool:
+    seen = datetime.fromisoformat(camera["seen_utc"])
+    return (now - seen).total_seconds() > CAMERA_OFFLINE_S
+
+
+def camera_states(store: OperationsStore, now: datetime) -> list[dict]:
+    """Every camera in use. A watcher that stops reporting must not look like a dry floor."""
+    out = []
+    for camera in store.list_cameras():
+        silent = _silent(camera, now)
+        out.append(
+            {
+                "machine_id": camera["machine_id"],
+                "state": "offline" if silent else camera["state"],
+                "simulated": camera["simulated"],
+                "last_seen_utc": camera["seen_utc"],
+                "state_since_utc": camera["seen_utc"] if silent else camera["state_since_utc"],
+                "learned_utc": camera["learned_utc"],
+            }
+        )
+    return out
 
 
 class LeakAlertService:
@@ -39,27 +62,78 @@ class LeakAlertService:
         self,
         store: OperationsStore,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        outbox: Outbox | None = None,
     ):
-        self.store, self.clock = store, clock
-        self._cameras: dict[str, CameraStatus] = {}
+        self.store, self.clock, self.outbox = store, clock, outbox
 
-    def camera_seen(self, machine_id: str, state: str, simulated: bool) -> None:
-        self._cameras[machine_id] = CameraStatus(state, simulated, self.clock())
+    def _camera(self, machine_id: str) -> dict | None:
+        return next((c for c in self.store.list_cameras() if c["machine_id"] == machine_id), None)
+
+    def camera_seen(
+        self, machine_id: str, state: str, simulated: bool, learned: datetime | None = None
+    ) -> None:
+        now = self.clock()
+        with self.store.transaction() as conn:
+            known = self._camera(machine_id)
+            same = known and known["state"] == state and not _silent(known, now)
+            self.store.save_camera(
+                conn,
+                {
+                    "machine_id": machine_id,
+                    "state": state,
+                    "simulated": simulated,
+                    "seen_utc": now.isoformat(),
+                    "state_since_utc": known["state_since_utc"] if same else now.isoformat(),
+                    "learned_utc": learned.isoformat() if learned else None,
+                    "retired_utc": None,  # a retired camera that reports again is back in use
+                },
+            )
 
     def cameras(self) -> list[dict]:
+        return camera_states(self.store, self.clock())
+
+    def retire_camera(self, machine_id: str, principal: Principal) -> None:
+        now = self.clock().isoformat()
+        with self.store.transaction() as conn:
+            camera = self._camera(machine_id)
+            if camera is None:
+                raise CameraNotFound(f"No camera is in use for {machine_id}")
+            self.store.save_camera(conn, {**camera, "retired_utc": now})
+            self.store.append_audit(
+                conn,
+                ts_utc=now,
+                actor=principal.user_id,
+                actor_role=principal.role.value,
+                action="camera.retired",
+                subject_type="camera",
+                subject_id=machine_id,
+                details={"last_state": camera["state"], "last_seen_utc": camera["seen_utc"]},
+            )
+
+    def expire_snapshots(self, days: int) -> int:
+        """Delete the pictures of alerts acknowledged at least this many days ago. 0 keeps all."""
+        if days <= 0:
+            return 0
         now = self.clock()
-        return [
-            {
-                "machine_id": machine_id,
-                # A watcher that stops reporting must not look like a dry floor.
-                "state": "offline"
-                if (now - camera.seen).total_seconds() > CAMERA_OFFLINE_S
-                else camera.state,
-                "simulated": camera.simulated,
-                "last_seen_utc": camera.seen.isoformat(),
-            }
-            for machine_id, camera in sorted(self._cameras.items())
-        ]
+        with self.store.transaction() as conn:
+            until = (now - timedelta(days=days)).isoformat()
+            alerts = self.store.delete_leak_snapshots(conn, until)
+            for alert in alerts:
+                self.store.append_audit(
+                    conn,
+                    ts_utc=now.isoformat(),
+                    actor="system",
+                    actor_role="system",
+                    action="leak.snapshots_expired",
+                    subject_type="leak_alert",
+                    subject_id=alert["id"],
+                    details={
+                        "machine_id": alert["machine_id"],
+                        "acknowledged_utc": alert["acknowledged_utc"],
+                        "kept_days": days,
+                    },
+                )
+        return len(alerts)
 
     def report(
         self,
@@ -75,6 +149,10 @@ class LeakAlertService:
         now = self.clock().isoformat()
         with self.store.transaction() as conn:
             alert = self.store.open_leak_alert(machine_id)
+            before = (alert["severity"], alert["simulated"]) if alert else None
+            # Only the user who opened an alert may change its picture and measurements.
+            reporter = self.store.leak_reporter(alert["id"]) if alert else None
+            own = reporter in (None, principal.user_id)
             action = "leak.updated" if alert else "leak.detected"
             if alert is None:
                 alert = {
@@ -92,12 +170,17 @@ class LeakAlertService:
                 alert["severity"] = severity
             alert |= {
                 "updated_utc": now,
-                "area_percent": area_percent,
-                "seconds_visible": seconds_visible,
                 # A real report must never stay labelled as a simulation.
                 "simulated": alert["simulated"] and simulated,
             }
-            self.store.save_leak_alert(conn, alert, snapshot)
+            if own:
+                alert |= {"area_percent": area_percent, "seconds_visible": seconds_visible}
+            self.store.save_leak_alert(
+                conn, alert, snapshot if own else None, reported_by=principal.user_id
+            )
+            # Tell phones about a new alert, one that got worse, or a simulation that is now real.
+            if self.outbox and before != (alert["severity"], alert["simulated"]):
+                self.outbox.enqueue_leak(conn, alert, self.clock())
             self._audit(
                 conn,
                 now,
@@ -108,6 +191,7 @@ class LeakAlertService:
                 area_percent=area_percent,
                 simulated=simulated,
                 snapshot_sha256=hashlib.sha256(snapshot).hexdigest(),
+                snapshot_stored=own,
             )
         return alert
 

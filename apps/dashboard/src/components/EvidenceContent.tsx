@@ -1,4 +1,4 @@
-import { deviationText, featureLabel, fmtMeasure, fmtTimestamp, humanize, plural } from "../format";
+import { SPEED_LABELS, deviationText, featureLabel, fmtMeasure, fmtTimestamp, humanize, plural } from "../format";
 
 // Readable view of evidence content (shapes: intelligence/agent/tools.py).
 // Keys without a label here are still shown, with a label derived from the
@@ -22,6 +22,7 @@ const FIELDS: Record<string, Field> = {
   air_temperature_k: { label: "Air temperature", unit: "K", digits: 1 },
   process_temperature_k: { label: "Process temperature", unit: "K", digits: 1 },
   rotational_speed_rpm: { label: "Spindle speed", unit: "rpm", digits: 0 },
+  commanded_speed_rpm: { label: "Commanded speed", unit: "rpm", digits: 0 },
   torque_nm: { label: "Torque", unit: "Nm", digits: 1 },
   tool_wear_min: { label: "Tool wear", unit: "min", digits: 0 },
   temp_rise_k: { label: "Temperature rise over ambient", unit: "K", digits: 1 },
@@ -36,6 +37,10 @@ const FIELDS: Record<string, Field> = {
   issues: { label: "Issues found" },
   machine_id: { label: "Machine" },
   alarm: { label: "Alarm active" },
+  detector_alarm: { label: "Alarm from the anomaly detector" },
+  speed: { label: "Spindle speed check" },
+  status: { label: "Result" },
+  deviation_percent: { label: "Difference from commanded speed", unit: "%", digits: 1 },
   score: { label: "Anomaly score", unit: RANGE_WIDTHS, digits: 2 },
   threshold: { label: "Alarm threshold", unit: RANGE_WIDTHS, digits: 2 },
   consecutive_exceedances: { label: "Consecutive readings over threshold" },
@@ -70,6 +75,7 @@ function scalarText(value: unknown, field: Field, key: string): string {
     const sign = /(^|_)change$/.test(key) && value > 0 ? "+" : "";
     return `${sign}${fmtMeasure(value, field.digits)}${field.unit ? ` ${field.unit}` : ""}`;
   }
+  if (key === "status" && Object.hasOwn(SPEED_LABELS, String(value))) return SPEED_LABELS[String(value)];
   if (key === "timestamp") return fmtTimestamp(String(value));
   return String(value);
 }
@@ -154,9 +160,12 @@ function KeyValues({ content }: { content: Obj }) {
 }
 
 export function EvidenceContent({ content }: { content: Obj }) {
-  const { text, ...rest } = content;
+  // The signals explain the detector, not a speed alarm. Evidence from v0.1 has no detector_alarm.
+  const { top_features: _, ...withoutSignals } = content;
+  const shown = "detector_alarm" in content && content.detector_alarm !== true ? withoutSignals : content;
+  const { text, ...rest } = shown;
   const isText = typeof text === "string";
-  const fields = isText ? rest : content;
+  const fields = isText ? rest : shown;
   return (
     <>
       {isText && <p style={{ whiteSpace: "pre-wrap", margin: "6px 0" }}>{text}</p>}

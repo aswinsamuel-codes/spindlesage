@@ -58,7 +58,7 @@ export function AuditView() {
               </tr>
             </thead>
             <tbody>
-              {[...data.events].reverse().map((e) => (
+              {data.events.map((e) => (
                 <tr key={e.seq}>
                   <td className="num">{e.seq}</td>
                   <td className="num" style={{ whiteSpace: "nowrap" }}>

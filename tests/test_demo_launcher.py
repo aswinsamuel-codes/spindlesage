@@ -36,7 +36,7 @@ def free_port():
 @pytest.fixture
 def launched(monkeypatch, tmp_path):
     """Run main() without training models or serving; records what it would have used."""
-    seen = SimpleNamespace(settings=None, keys=None, address=None)
+    seen = SimpleNamespace(settings=None, keys=None, analysts=None, address=None)
     dist = tmp_path / "dist"
     dist.mkdir()
     (dist / "index.html").write_text("demo", encoding="utf-8")
@@ -47,8 +47,8 @@ def launched(monkeypatch, tmp_path):
         seen.settings = settings
         return SimpleNamespace(store=OperationsStore(settings.db_path))
 
-    def fake_create_app(settings, services, keys):
-        seen.keys = keys
+    def fake_create_app(settings, services, keys, analysts):
+        seen.keys, seen.analysts = keys, analysts
 
     def fake_run(self, sockets):
         seen.address = sockets[0].getsockname()
@@ -93,10 +93,15 @@ def test_environment_cannot_redirect_to_real_data_or_paid_engine(
     monkeypatch.setenv("SPINDLESAGE_DB_PATH", str(real / "real.db"))
     monkeypatch.setenv("SPINDLESAGE_API_KEYS_FILE", str(real / "keys.json"))
     monkeypatch.setenv("SPINDLESAGE_ENGINE", "claude")
+    monkeypatch.setenv("SPINDLESAGE_SOUND_PROVIDERS", "claude,openai")
+    monkeypatch.setenv("SPINDLESAGE_TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("SPINDLESAGE_TELEGRAM_CHAT_ID", "42")
 
     assert demo.main(["--port", str(free_port)]) == 0
 
     assert launched.settings.engine == "rules"
+    assert launched.analysts == {} and launched.settings.sound_providers == ()
+    assert launched.settings.telegram_bot_token is None
     assert launched.settings.db_path.is_relative_to(launched.temp_root)
     assert launched.settings.api_keys_file.is_relative_to(launched.temp_root)
     assert launched.address == ("127.0.0.1", free_port)
@@ -113,6 +118,21 @@ def test_each_key_is_printed_once_to_stdout_only(launched, free_port, capsys, ca
     assert "TEMPORARY" in out
     assert "ss_" not in err + caplog.text
     out.encode("ascii")  # prints on any Windows console
+
+
+def test_the_note_about_approvals_is_true_for_every_scenario(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(demo.REPO_ROOT)
+    for scenario in demo.SCENARIOS:
+        settings = replace(
+            demo.demo_settings(scenario, tmp_path), db_path=":memory:", ai4i_path=None
+        )
+        registry, keys = demo.create_demo_keys()
+        client = TestClient(create_app(settings, build_services(settings), registry, analysts={}))
+        url = f"/machines/{demo.DEMO_MACHINE}/recommendations"
+        approvals = client.post(url, headers={"X-API-Key": keys["alice"]}).json()["approvals"]
+        demo.print_instructions(8000, scenario, keys)
+        says_none = "no approval request" in capsys.readouterr().out
+        assert says_none == (approvals == []), scenario
 
 
 def test_missing_dashboard_shows_build_command(monkeypatch, tmp_path):

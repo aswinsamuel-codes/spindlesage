@@ -1,0 +1,57 @@
+# Allow-list: send the build only what the image needs. Everything else stays out,
+# including tests, research, experiments, datasets, local data and secrets.
+*
+
+!pyproject.toml
+!uv.lock
+!.python-version
+!LICENSE
+!apps/__init__.py
+!apps/api/
+!apps/dashboard/
+!core/
+!integrations/
+!intelligence/
+!knowledge/
+!datasets/fixtures/
+
+# Never send these, even from inside an allowed folder.
+# Secrets and settings: never commit or copy .env.
+.env
+.env.*
+**/.env
+**/.env.*
+*.env
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/id_rsa*
+**/api_keys*.json
+# Local data, databases, build output and tools
+.spindlesage
+**/.spindlesage
+**/*.db
+**/*.db-*
+**/*.sqlite*
+.git
+.github
+.claude
+.venv
+**/.venv
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.ruff_cache
+.coverage
+apps/dashboard/node_modules
+apps/dashboard/dist
+**/node_modules
+tests
+research
+experiments
+datasets/raw
+datasets/processed
+data
+docs
+scripts

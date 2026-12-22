@@ -10,6 +10,7 @@ import base64
 import logging
 from collections.abc import Callable, Iterable
 from dataclasses import asdict
+from datetime import UTC, datetime
 
 import numpy as np
 
@@ -36,11 +37,18 @@ def parse_region(text: str) -> Region:
     return x, y, w, h
 
 
-def crop(frame: np.ndarray, region: Region) -> np.ndarray:
+def region_box(frame: np.ndarray, region: Region) -> tuple[int, int, int, int]:
+    """The region in pixels: left, top, right, bottom."""
     height, width = frame.shape[:2]
     x, y, w, h = region
     top, left = int(y * height), int(x * width)
-    return frame[top : top + max(1, int(h * height)), left : left + max(1, int(w * width))]
+    right, bottom = left + max(1, int(w * width)), top + max(1, int(h * height))
+    return left, top, min(right, width), min(bottom, height)
+
+
+def crop(frame: np.ndarray, region: Region) -> np.ndarray:
+    left, top, right, bottom = region_box(frame, region)
+    return frame[top:bottom, left:right]
 
 
 def snapshot(picture: np.ndarray, max_width: int = 640) -> str:
@@ -63,10 +71,14 @@ class LeakWatcher:
         config: LeakConfig | None = None,
         simulated: bool = False,
         encode: Callable[[np.ndarray], str] = snapshot,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ):
         self.machine_id, self.region, self.simulated = machine_id, region, simulated
-        self._post, self._encode = post, encode
+        self._post, self._encode, self._clock = post, encode, clock
+        self._config = config
         self.detector = LeakDetector(config)
+        self._shape: tuple[int, ...] | None = None
+        self._learned: datetime | None = None  # when the current dry floor was learned
         self._unsent: dict | None = None
         self._last_heartbeat = self._last_attempt = float("-inf")
         self._state = ""
@@ -81,10 +93,22 @@ class LeakWatcher:
     def step(self, now: float, frame: np.ndarray | None) -> None:
         if frame is None:
             state = "no_video"
+        elif self._shape not in (None, frame.shape):
+            log.warning(
+                "%s: the camera's picture size changed; learning the floor again, so check "
+                "that it is dry",
+                self.machine_id,
+            )
+            self.detector, self._shape = LeakDetector(self._config), frame.shape
+            self._learned = None
+            state = "view_blocked"
         else:
+            self._shape = frame.shape
             picture = crop(frame, self.region)
             seen = self.detector.update(picture.mean(axis=2, dtype=np.float32), now)
             state = seen.state
+            if state != "learning" and self._learned is None:
+                self._learned = self._clock()
             if seen.alert:
                 log.warning("%s: possible leak, %s", self.machine_id, seen.alert)
                 self._unsent = {
@@ -99,7 +123,10 @@ class LeakWatcher:
             if state != self._state:
                 log.info("%s: %s", self.machine_id, state.replace("_", " "))
             self._state, self._last_heartbeat = state, now
-            self._try_post("camera", {"state": state, "simulated": self.simulated})
+            body = {"state": state, "simulated": self.simulated}
+            if self._learned:  # an API that does not know this field ignores it
+                body["learned_utc"] = self._learned.isoformat()
+            self._try_post("camera", body)
 
     def _send_alert(self, now: float) -> None:
         self._last_attempt = now

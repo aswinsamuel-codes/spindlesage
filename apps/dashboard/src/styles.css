@@ -384,6 +384,7 @@ th.num {
 .tabs button[aria-pressed="true"] {
   background: var(--surface-2);
   font-weight: 600;
+  border-color: var(--accent);
 }
 
 /* Chart */
@@ -418,4 +419,69 @@ th.num {
 .login form {
   display: grid;
   gap: 10px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.alert-message {
+  display: grid;
+  gap: 6px;
+}
+.alert-message p,
+.card.alert p.small {
+  margin: 0;
+}
+
+/* Wall screen: read from a few metres away. */
+.wall {
+  font-size: clamp(16px, 1.5vw, 30px);
+}
+.wall main {
+  max-width: none;
+}
+.wall h2 {
+  font-size: 1.35em;
+}
+.wall .mono {
+  font-size: 0.85em;
+}
+.wall p {
+  margin: 4px 0 0;
+}
+.wall .grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 17em), 1fr));
+}
+.wall article {
+  display: grid;
+  gap: 12px;
+  align-content: start;
+}
+.wall .badge {
+  font-size: 1em;
+  white-space: normal;
+}
+.wall-bar {
+  font-size: 16px;
+}
+.wall-emergency {
+  border-width: 6px;
+}
+.wall-emergency h2 {
+  font-size: 2em;
+}
+.wall-lost {
+  background: #a51f1f;
+  color: #ffffff;
+  padding: 20px 16px;
+  text-align: center;
+}
+.wall-lost strong {
+  font-size: 2em;
+  line-height: 1.2;
 }

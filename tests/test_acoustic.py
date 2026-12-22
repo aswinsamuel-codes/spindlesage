@@ -21,8 +21,10 @@ from core.event_engine.roles import Role
 from intelligence.acoustic.analysts import (
     AcousticInput,
     AnalystError,
+    AnalystReply,
     ClaudeAnalyst,
     OpenAIAnalyst,
+    default_analysts,
     parse_assessment,
 )
 from intelligence.acoustic.features import AudioError, measure, read_wav, spectrogram_png
@@ -140,6 +142,14 @@ def test_nested_measurements_can_be_cited():
     parse_assessment(json.dumps(reply), item())
 
 
+def test_an_anomaly_without_observations_is_rejected():
+    reply = {**REPLY, "observations": []}
+    with pytest.raises(AnalystError, match="without evidence"):
+        parse_assessment(json.dumps(reply), item(reference=True))
+    calm = {**reply, "assessment": "no_clear_anomaly"}
+    assert parse_assessment(json.dumps(calm), item()).observations == []
+
+
 @pytest.mark.parametrize("text", [None, "", "not json", "{}"])
 def test_malformed_replies_are_rejected(text):
     with pytest.raises(AnalystError, match="expected format"):
@@ -166,22 +176,23 @@ def claude(status, body, seen=None):
     return ClaudeAnalyst(client)
 
 
-def claude_body(text, stop="end_turn"):
+def claude_body(text, stop="end_turn", model="claude-opus-5-5"):
     return {
         "id": "msg_1",
         "type": "message",
         "role": "assistant",
-        "model": "claude-opus-5-5",
+        "model": model,
         "content": [{"type": "text", "text": text}],
         "stop_reason": stop,
         "stop_sequence": None,
-        "usage": {"input_tokens": 1, "output_tokens": 1},
+        "usage": {"input_tokens": 900, "output_tokens": 40},
     }
 
 
 def test_claude_gets_pictures_and_numbers_but_no_audio():
     seen = []
-    result = claude(200, claude_body(json.dumps(REPLY)), seen).assess(item(reference=True))
+    reply = claude(200, claude_body(json.dumps(REPLY)), seen).assess(item(reference=True))
+    result = reply.assessment
     assert result.assessment == "possible_anomaly"
     _, body = seen[0]
     kinds = [part["type"] for part in body["messages"][0]["content"]]
@@ -204,6 +215,30 @@ def test_claude_failures_are_safe_messages(status, body, message):
     with pytest.raises(AnalystError, match=message) as caught:
         claude(status, body).assess(item())
     assert "SECRET" not in str(caught.value)
+
+
+USAGE = {"served_model": "claude-fallback", "input_tokens": 900, "output_tokens": 40}
+
+
+def test_claude_usage_names_the_model_that_answered():
+    body = claude_body(json.dumps(REPLY), model="claude-fallback")
+    assert claude(200, body).assess(item()).usage == USAGE
+
+
+@pytest.mark.parametrize(
+    "text, stop",
+    [("{", "max_tokens"), ("", "refusal"), ("not json", "end_turn")],
+)
+def test_a_billed_claude_call_that_failed_keeps_its_usage(text, stop):
+    with pytest.raises(AnalystError) as caught:
+        claude(200, claude_body(text, stop, "claude-fallback")).assess(item())
+    assert caught.value.usage == USAGE
+
+
+def test_a_refused_claude_call_has_no_usage():
+    with pytest.raises(AnalystError) as caught:
+        claude(500, {"error": {"type": "api_error", "message": "x"}}).assess(item())
+    assert caught.value.usage is None
 
 
 def fake_openai(status, body, seen=None):
@@ -237,13 +272,20 @@ def openai_body(content, finish="stop", refusal=None):
 
 def test_openai_uses_the_configured_server_and_model():
     seen = []
-    result = fake_openai(200, openai_body(json.dumps(REPLY)), seen).assess(item())
-    assert result.summary == REPLY["summary"]
+    reply = fake_openai(200, openai_body(json.dumps(REPLY)), seen).assess(item())
+    assert reply.assessment.summary == REPLY["summary"]
+    # This server did not report tokens.
+    assert reply.usage == {
+        "served_model": "some-model",
+        "input_tokens": None,
+        "output_tokens": None,
+    }
     request, body = seen[0]
     assert str(request.url) == "http://local.test/v1/chat/completions"
     assert body["model"] == "some-model"
     assert [part["type"] for part in body["messages"][1]["content"]] == ["text", "image_url"]
     assert body["response_format"]["json_schema"]["strict"] is True
+    assert body["max_completion_tokens"] == 16000  # caps the cost of one call
 
 
 @pytest.mark.parametrize(
@@ -261,6 +303,22 @@ def test_openai_failures_are_safe_messages(status, body, message):
     with pytest.raises(AnalystError, match=message) as caught:
         fake_openai(status, body).assess(item())
     assert "SECRET" not in str(caught.value)
+
+
+def test_a_cut_off_openai_reply_keeps_its_usage():
+    tokens = {"prompt_tokens": 900, "completion_tokens": 40, "total_tokens": 940}
+    with pytest.raises(AnalystError, match="cut off") as caught:
+        fake_openai(200, {**openai_body("{", "length"), "usage": tokens}).assess(item())
+    assert caught.value.usage == {**USAGE, "served_model": "some-model"}
+
+
+def test_only_named_providers_are_built(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    assert default_analysts() == {} and default_analysts([]) == {}
+    assert list(default_analysts({"openai"})) == ["openai"]
+    assert list(default_analysts(["openai", "claude"])) == ["claude", "openai"]
+    with pytest.raises(ValueError, match="gemini"):
+        default_analysts(["claude", "gemini"])
 
 
 def test_openai_without_setup_says_what_is_missing(monkeypatch):
@@ -283,7 +341,7 @@ class FakeAnalyst:
         self.items.append(given)
         if self.error:
             raise AnalystError(self.error)
-        return parse_assessment(json.dumps(REPLY), given)
+        return AnalystReply(parse_assessment(json.dumps(REPLY), given), USAGE)
 
 
 KEYS = {"k-tech": ("alice", Role.TECHNICIAN), "k-view": ("vera", Role.VIEWER)}

@@ -1,0 +1,78 @@
+# SpindleSage on one host (for example a VM inside the factory network).
+#
+#   cp .env.example .env              # then fill in what you need; never commit .env
+#   docker compose build
+#   docker compose run --rm --no-deps api python -m apps.api.keys add --user admin --role admin
+#   docker compose up -d
+#
+# The API is published on 127.0.0.1 only. For access from other computers put an HTTPS
+# reverse proxy in front (browsers also need HTTPS for the microphone); do not change the
+# port binding to 0.0.0.0.
+#
+# Advisory only: no service here can send a command to a machine. Never add
+# privileged mode, host networking or the Docker socket.
+
+name: spindlesage
+
+services:
+  api:
+    build:
+      context: .
+      target: api
+    image: spindlesage:local
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      SPINDLESAGE_DATA_DIR: /data
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - spindlesage-data:/data
+      # Optional: the AI4I dataset for the failure-risk model, read-only. Without it the API
+      # runs and /health says "failure_risk_model": "not loaded".
+      # - ./datasets/raw/ai4i2020:/app/datasets/raw/ai4i2020:ro
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  # One service per CCTV camera, one camera per machine. Copy this block for more cameras,
+  # each with its own .env.camera-N file, machine and region.
+  camera-1:
+    profiles: [camera]
+    build:
+      context: .
+      target: camera
+    image: spindlesage-camera:local
+    # SPINDLESAGE_CAMERA_URL and SPINDLESAGE_INGEST_KEY, kept apart from the API's .env.
+    env_file:
+      - path: .env.camera-1
+        required: false
+    command:
+      - --machine
+      - cnc-sim-01
+      - --source
+      - stream
+      - --region
+      - "0,0.5,1,0.5"
+      - --api
+      - http://api:8000
+    volumes:
+      # Pictures from --check land here.
+      - camera-checks:/checks
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  spindlesage-data:
+  camera-checks:

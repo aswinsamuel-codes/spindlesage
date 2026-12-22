@@ -31,6 +31,8 @@ export interface MaintenanceRecord {
 export interface MachineDetail extends Machine {
   commissioned: string;
   spindle_max_rpm: number;
+  /** Whether the commanded speed includes the operator's override. null: nobody has said. */
+  command_includes_override: boolean | null;
   maintenance_history: MaintenanceRecord[];
 }
 
@@ -43,6 +45,7 @@ export interface Reading {
   rotational_speed_rpm: number;
   torque_nm: number;
   tool_wear_min: number;
+  commanded_speed_rpm: number | null;
 }
 
 export interface TopFeature {
@@ -51,11 +54,25 @@ export interface TopFeature {
   direction: "above" | "below";
 }
 
-export interface Anomaly {
+export type SpeedStatus = "ok" | "drift" | "not_reached" | "settling" | "stopped" | "not_assessed";
+
+export interface SpeedCheck {
+  status: SpeedStatus;
   alarm: boolean;
+  deviation_percent: number | null;
+  /** A lower-case phrase without a full stop. */
+  reason: string;
+}
+
+export interface Anomaly {
+  /** The detector or the speed check. */
+  alarm: boolean;
+  detector_alarm: boolean;
+  speed: SpeedCheck;
   score: number;
   threshold: number;
   consecutive_exceedances: number;
+  /** Explains the detector only, not a speed alarm. */
   top_features: TopFeature[];
   samples: number;
 }
@@ -207,6 +224,7 @@ export interface AcousticProvider {
 }
 
 export interface AcousticResult {
+  notice: string;
   model: string | null;
   measurements: Measurements;
   reference: Measurements | null;
@@ -220,6 +238,7 @@ export interface AcousticResult {
     suggested_checks: string[];
     limitations: string[];
   } | null;
+  usage: { served_model: string | null; input_tokens: number | null; output_tokens: number | null } | null;
   error: string | null;
 }
 
@@ -240,9 +259,40 @@ export interface LeakAlert {
 
 export type CameraState = "learning" | "clear" | "changed" | "alert" | "view_blocked" | "no_video" | "offline";
 
+export interface Camera {
+  machine_id: string;
+  state: CameraState;
+  simulated: boolean;
+  last_seen_utc: string;
+  state_since_utc: string;
+  /** When the watcher learned the dry floor. */
+  learned_utc: string | null;
+}
+
 export interface LeakOverview {
+  notice: string;
   alerts: LeakAlert[];
-  cameras: { machine_id: string; state: CameraState; simulated: boolean; last_seen_utc: string }[];
+  cameras: Camera[];
+}
+
+export type PhoneAlertError =
+  | "token_refused"
+  | "chat_refused"
+  | "rate_limited"
+  | "unreachable"
+  | "server_error"
+  | "unexpected_reply"
+  | "internal_error";
+
+export interface PhoneAlertStatus {
+  enabled: boolean;
+  channel: string;
+  queued: number;
+  held: number;
+  failed: number;
+  failing: boolean;
+  last_sent_utc: string | null;
+  last_error: PhoneAlertError | null;
 }
 
 export class ApiError extends Error {
@@ -253,6 +303,9 @@ export class ApiError extends Error {
     super(message);
   }
 }
+
+/** Give up on a read that hangs, so polling recovers when the network does. */
+const READ_TIMEOUT_MS = 10_000;
 
 const API_BASE: string = import.meta.env.VITE_API_BASE ?? (import.meta.env.DEV ? "/api" : "");
 
@@ -271,6 +324,7 @@ export class ApiClient {
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: method === "GET" ? AbortSignal.timeout(READ_TIMEOUT_MS) : undefined,
     });
     if (!response.ok) {
       let detail = response.statusText;
@@ -313,10 +367,15 @@ export class ApiClient {
       provider,
     });
   leakAlerts = () => this.request<LeakOverview>("GET", "/leak-alerts");
-  leakSnapshot = (id: string) =>
-    this.request<{ jpeg: string }>("GET", `/leak-alerts/${encodeURIComponent(id)}/snapshot`);
+  leakSnapshot = (id: string, which: "latest" | "first") =>
+    this.request<{ jpeg: string }>("GET", `/leak-alerts/${encodeURIComponent(id)}/snapshot?which=${which}`);
   acknowledgeLeak = (id: string, note: string) =>
     this.request<LeakAlert>("POST", `/leak-alerts/${encodeURIComponent(id)}/acknowledge`, { note: note || null });
-  audit = (limit = 200) => this.request<AuditEvent[]>("GET", `/audit?limit=${limit}`);
+  retireCamera = (machineId: string) =>
+    this.request<{ ok: boolean }>("POST", `/machines/${encodeURIComponent(machineId)}/camera/retire`);
+  phoneAlerts = () => this.request<PhoneAlertStatus>("GET", "/notifications/status");
+  testPhoneAlert = () => this.request<{ status: string }>("POST", "/notifications/test");
+  /** Newest first. */
+  audit = (limit = 200) => this.request<AuditEvent[]>("GET", `/audit?limit=${limit}&order=desc`);
   verifyAudit = () => this.request<ChainCheck>("GET", "/audit/verify");
 }

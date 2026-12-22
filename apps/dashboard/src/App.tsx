@@ -1,17 +1,20 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { ApiClient, ApiError, type Me } from "./api";
 import { LeakAlerts } from "./components/LeakAlerts";
+import { PhoneAlerts } from "./components/PhoneAlerts";
 import { SessionProvider, readStoredKey, storeKey, useSession } from "./session";
 import { ApprovalsView } from "./views/Approvals";
 import { AuditView } from "./views/Audit";
 import { MachineView } from "./views/MachineDetail";
 import { Overview } from "./views/Overview";
 import { RecommendationView } from "./views/RecommendationView";
+import { WallView } from "./views/Wall";
 
 export type Route =
   | { name: "overview" }
   | { name: "machine"; id: string }
   | { name: "recommendation"; id: string }
+  | { name: "wall" }
   | { name: "approvals" }
   | { name: "audit" };
 
@@ -19,6 +22,7 @@ export function parseRoute(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
   if (parts[0] === "machines" && parts[1]) return { name: "machine", id: parts[1] };
   if (parts[0] === "recommendations" && parts[1]) return { name: "recommendation", id: parts[1] };
+  if (parts[0] === "wall") return { name: "wall" };
   if (parts[0] === "approvals") return { name: "approvals" };
   if (parts[0] === "audit") return { name: "audit" };
   return { name: "overview" };
@@ -79,6 +83,7 @@ function TopBar({ route }: { route: Route }) {
     ["#/", "Machines", route.name === "overview" || route.name === "machine"],
     ["#/approvals", "Approvals", route.name === "approvals"],
   ];
+  if (can("read")) links.push(["#/wall", "Wall screen", false]);
   if (can("read_audit")) links.push(["#/audit", "Audit trail", route.name === "audit"]);
   return (
     <header className="topbar">
@@ -103,11 +108,13 @@ function TopBar({ route }: { route: Route }) {
 function Shell() {
   const route = useRoute();
   const { can } = useSession();
+  if (route.name === "wall" && can("read")) return <WallView />;
   return (
     <>
       <TopBar route={route} />
       <main>
         {can("read") && <LeakAlerts />}
+        {can("read") && <PhoneAlerts showStatus={route.name === "overview"} />}
         {route.name === "overview" && <Overview />}
         {route.name === "machine" && <MachineView machineId={route.id} />}
         {route.name === "recommendation" && <RecommendationView recommendationId={route.id} />}
@@ -154,8 +161,8 @@ export function App({ makeClient = (key: string) => new ApiClient(key) }: { make
   return (
     <>
       <div className="banner" role="note">
-        Research build · all telemetry is <strong>simulated</strong> and models are trained on synthetic benchmarks ·
-        SpindleSage only recommends; it never controls machines.
+        Research build. Built-in demo data is simulated and models are trained on synthetic data. Not validated on real
+        machines. SpindleSage only recommends; it never controls machines.
       </div>
       {checking ? (
         <main>

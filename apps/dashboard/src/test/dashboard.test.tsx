@@ -101,6 +101,7 @@ function fakeClient(overrides: Partial<Record<keyof ApiClient, unknown>>): ApiCl
     approvals: vi.fn().mockResolvedValue([]),
     leakAlerts: vi.fn().mockResolvedValue({ alerts: [], cameras: [] }),
     acousticProviders: vi.fn().mockResolvedValue([]),
+    phoneAlerts: vi.fn().mockResolvedValue({ enabled: false, channel: "telegram", queued: 0, held: 0, failed: 0, failing: false, last_sent_utc: null, last_error: null }),
   };
   return { ...base, ...overrides } as unknown as ApiClient;
 }
@@ -191,6 +192,8 @@ describe("approvals", () => {
 
 const ANOMALY: Anomaly = {
   alarm: true,
+  detector_alarm: true,
+  speed: { status: "ok", alarm: false, deviation_percent: 0.4, reason: "measured spindle speed is 0.4% above the commanded 1500 rpm" },
   score: 10.41,
   threshold: 0.02,
   consecutive_exceedances: 12,

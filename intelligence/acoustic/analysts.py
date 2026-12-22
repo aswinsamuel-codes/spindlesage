@@ -14,6 +14,7 @@ import base64
 import importlib.util
 import json
 import os
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
@@ -38,6 +39,7 @@ support it, for example "crest_factor" or "strongest_tones". Prefix reference me
 - With a reference, describe what changed. Without one you do not know how this machine normally \
 sounds, so use "possible_anomaly" only for clear signs such as repeated impacts, and never use \
 high confidence.
+- "possible_anomaly" needs at least one observation.
 - Use "inconclusive" when the recording is quiet, clipped, short or ambiguous.
 - Offer causes as possibilities to check, never as a diagnosis. Do not predict when a part will \
 fail.
@@ -49,7 +51,14 @@ control machines.
 
 
 class AnalystError(RuntimeError):
-    """The provider gave no usable result; the message is safe to show to the user."""
+    """The provider gave no usable result; the message is safe to show to the user.
+
+    `usage` is set when the provider answered, because such a call is billed.
+    """
+
+    def __init__(self, message: str, usage: dict | None = None):
+        super().__init__(message)
+        self.usage = usage
 
 
 class Observation(BaseModel):
@@ -129,11 +138,17 @@ class AcousticInput:
         return [base64.standard_b64encode(p).decode("ascii") for p in pictures if p]
 
 
+@dataclass(frozen=True)
+class AnalystReply:
+    assessment: Assessment
+    usage: dict | None  # served_model, input_tokens, output_tokens
+
+
 class AcousticAnalyst(Protocol):
     name: str
     model: str
 
-    def assess(self, item: AcousticInput) -> Assessment: ...
+    def assess(self, item: AcousticInput) -> AnalystReply: ...
 
 
 def parse_assessment(text: str | None, item: AcousticInput) -> Assessment:
@@ -147,9 +162,29 @@ def parse_assessment(text: str | None, item: AcousticInput) -> Assessment:
     # "band_energy_percent.0-250 Hz" counts as a citation of "band_energy_percent".
     if any(not any(m == k or m.startswith((f"{k}.", f"{k}[")) for k in known) for m in cited):
         raise AnalystError("The AI cited measurements that do not exist, so its reply was rejected")
+    if result.assessment == "possible_anomaly" and not result.observations:
+        raise AnalystError("The AI reported an anomaly without evidence, so it was rejected")
     if item.reference is None and result.confidence == "high":
         result = result.model_copy(update={"confidence": "medium"})
     return result
+
+
+def _usage(response, input_name: str, output_name: str) -> dict:
+    """What was billed, and the model that answered: a fallback may have. None = not reported."""
+    tokens = getattr(response, "usage", None)
+    return {
+        "served_model": getattr(response, "model", None),
+        "input_tokens": getattr(tokens, input_name, None),
+        "output_tokens": getattr(tokens, output_name, None),
+    }
+
+
+def _reply(text: str | None, item: AcousticInput, usage: dict | None) -> AnalystReply:
+    try:
+        return AnalystReply(parse_assessment(text, item), usage)
+    except AnalystError as exc:
+        exc.usage = usage
+        raise
 
 
 class ClaudeAnalyst:
@@ -159,7 +194,7 @@ class ClaudeAnalyst:
         self._client = client
         self.model = model
 
-    def assess(self, item: AcousticInput) -> Assessment:
+    def assess(self, item: AcousticInput) -> AnalystReply:
         import anthropic
 
         content: list[dict] = [
@@ -195,12 +230,17 @@ class ClaudeAnalyst:
         except (anthropic.AnthropicError, TypeError) as exc:
             # The SDK raises before sending anything when it finds no credentials.
             raise AnalystError("Claude is not set up on the server; see the docs") from exc
+        usage = _usage(response, "input_tokens", "output_tokens")
         if response.stop_reason == "refusal":
-            raise AnalystError("Claude declined this request")
+            raise AnalystError("Claude declined this request", usage)
         if response.stop_reason == "max_tokens":
-            raise AnalystError("Claude's reply was cut off")
+            raise AnalystError("Claude's reply was cut off", usage)
         text = next((b.text for b in response.content if b.type == "text"), None)
-        return parse_assessment(text, item)
+        return _reply(text, item, usage)
+
+
+# Room for a reasoning model's hidden reasoning as well as the short JSON reply.
+OPENAI_MAX_OUTPUT_TOKENS = 16000
 
 
 class OpenAIAnalyst:
@@ -210,7 +250,7 @@ class OpenAIAnalyst:
         self._client = client
         self.model = model or os.environ.get(OPENAI_MODEL_VAR, "")
 
-    def assess(self, item: AcousticInput) -> Assessment:
+    def assess(self, item: AcousticInput) -> AnalystReply:
         reason = None if self._client else openai_unavailable()
         if reason:
             raise AnalystError(reason)
@@ -225,6 +265,7 @@ class OpenAIAnalyst:
             client = self._client or openai.OpenAI(timeout=TIMEOUT_S, max_retries=1)
             response = client.chat.completions.create(
                 model=self.model,
+                max_completion_tokens=OPENAI_MAX_OUTPUT_TOKENS,  # caps the cost of one call
                 messages=[
                     {"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": content},
@@ -248,14 +289,15 @@ class OpenAIAnalyst:
             raise AnalystError("Could not reach the OpenAI-compatible server") from exc
         except openai.OpenAIError as exc:
             raise AnalystError("OpenAI is not set up on the server; see the docs") from exc
+        usage = _usage(response, "prompt_tokens", "completion_tokens")
         if not response.choices:
-            raise AnalystError("The OpenAI reply was empty")
+            raise AnalystError("The OpenAI reply was empty", usage)
         choice = response.choices[0]
         if getattr(choice.message, "refusal", None):
-            raise AnalystError("The OpenAI model declined this request")
+            raise AnalystError("The OpenAI model declined this request", usage)
         if choice.finish_reason == "length":
-            raise AnalystError("The OpenAI reply was cut off")
-        return parse_assessment(choice.message.content, item)
+            raise AnalystError("The OpenAI reply was cut off", usage)
+        return _reply(choice.message.content, item, usage)
 
 
 def openai_unavailable() -> str | None:
@@ -266,5 +308,10 @@ def openai_unavailable() -> str | None:
     return f"Set {' and '.join(missing)} on the server" if missing else None
 
 
-def default_analysts() -> dict[str, AcousticAnalyst]:
-    return {"claude": ClaudeAnalyst(), "openai": OpenAIAnalyst()}
+def default_analysts(enabled: Collection[str] = ()) -> dict[str, AcousticAnalyst]:
+    """Only the providers the owner named. Calls can cost money, so the default is none."""
+    unknown = sorted(set(enabled) - set(PROVIDERS))
+    if unknown:
+        raise ValueError(f"Unknown sound provider: {', '.join(unknown)}")
+    builders = {"claude": ClaudeAnalyst, "openai": OpenAIAnalyst}
+    return {name: builders[name]() for name in PROVIDERS if name in enabled}

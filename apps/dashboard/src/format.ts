@@ -26,6 +26,13 @@ export function fmtMeasure(value: number, digits?: number): string {
     : fmtNumber(value, digits);
 }
 
+/** "14:02 UTC", with the date when it is not today. */
+export const fmtClock = (iso: string | Date, now: Date = new Date()) =>
+  new Date(iso).toISOString().slice(0, 10) === now.toISOString().slice(0, 10) ? `${fmtTime(iso)} UTC` : fmtDateTime(iso);
+
+/** Turns an API phrase ("the commanded speed is zero") into a sentence. */
+export const sentence = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1).replace(/\.$/, "")}.`;
+
 /** Like fmtDateTime, but returns text that is not a date unchanged. */
 export const fmtTimestamp = (iso: string) => (Number.isNaN(Date.parse(iso)) ? iso : fmtDateTime(iso));
 
@@ -72,3 +79,12 @@ export function featureLabel(feature: string): string {
 export function deviationText(f: { exceedance_band_widths: number; direction: "above" | "below" }): string {
   return `${f.direction} its healthy range by ${fmtMeasure(f.exceedance_band_widths, 1)} times that range's width`;
 }
+
+export const SPEED_LABELS: Record<string, string> = {
+  ok: "Speed OK",
+  drift: "Speed drift",
+  not_reached: "Commanded speed not reached",
+  settling: "Speed settling",
+  stopped: "Spindle commanded to stop",
+  not_assessed: "Speed not checked",
+};

@@ -2,24 +2,41 @@
 
 from __future__ import annotations
 
+import ctypes
+import logging
 import os
+import sys
 import threading
 import time
 from collections.abc import Iterator
 
 import numpy as np
 
+log = logging.getLogger(__name__)
+
 URL_ENV = "SPINDLESAGE_CAMERA_URL"
 STALE_S = 5.0
+TIMEOUT_MS = 10_000
 
 # (seconds, BGR picture) or (seconds, None) while there is no video
 Frame = tuple[float, np.ndarray | None]
 
 
+def _set_env(name: str, value: str) -> None:
+    os.environ[name] = value
+    if sys.platform == "win32":
+        # OpenCV's FFmpeg library uses an older C runtime with its own copy of the
+        # environment, so it does not see changes made through os.environ.
+        ctypes.cdll.msvcrt._putenv(f"{name}={value}".encode())
+
+
 def load_cv2():
     # FFmpeg would print the camera address, which usually contains its password.
-    os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")
-    os.environ.setdefault("OPENCV_LOG_LEVEL", "SILENT")
+    _set_env("OPENCV_FFMPEG_LOGLEVEL", "-8")
+    _set_env("OPENCV_LOG_LEVEL", "SILENT")
+    # Over UDP, lost packets smear the picture, which looks like a change on the floor.
+    if "OPENCV_FFMPEG_CAPTURE_OPTIONS" not in os.environ:
+        _set_env("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
     try:
         import cv2
     except ImportError:
@@ -34,12 +51,22 @@ def camera_url_from_env() -> str:
     return url
 
 
+def open_live(address: str | int):
+    """Open a stream address or a webcam number. Check isOpened() on the result."""
+    cv2 = load_cv2()
+    if isinstance(address, int):
+        return cv2.VideoCapture(address)
+    limits = [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, TIMEOUT_MS]
+    limits += [cv2.CAP_PROP_READ_TIMEOUT_MSEC, TIMEOUT_MS]
+    return cv2.VideoCapture(address, cv2.CAP_FFMPEG, limits)
+
+
 def video_file(path: str, fps: float) -> Iterator[Frame]:
     """Play a recording as fast as possible, on the recording's own clock."""
     cv2 = load_cv2()
     capture = cv2.VideoCapture(path)
     if not capture.isOpened():
-        raise SystemExit(f"Cannot open the video file {path}")
+        raise SystemExit("Cannot open the video file given to --source")
     try:
         rate = capture.get(cv2.CAP_PROP_FPS) or 25.0
         index, due = 0, 0.0
@@ -64,15 +91,21 @@ class LiveCamera:
         self._stop = threading.Event()
 
     def _read(self) -> None:
-        cv2 = load_cv2()
         while not self._stop.is_set():
-            capture = cv2.VideoCapture(self._address)
-            while capture.isOpened() and not self._stop.is_set():
-                ok, frame = capture.read()
-                if not ok:
-                    break
-                self._latest = (time.monotonic(), frame)
-            capture.release()
+            capture = None
+            try:
+                capture = open_live(self._address)
+                while capture.isOpened() and not self._stop.is_set():
+                    ok, frame = capture.read()
+                    if not ok or frame is None or not frame.size:
+                        break
+                    self._latest = (time.monotonic(), frame)
+            except Exception as exc:  # anything else would end this thread and the video
+                # Only the type: the text could contain the camera address.
+                log.error("Reading the camera failed (%s); trying again", type(exc).__name__)
+            finally:
+                if capture is not None:
+                    capture.release()
             self._stop.wait(self._retry_s)
 
     def frames(self, fps: float) -> Iterator[Frame]:

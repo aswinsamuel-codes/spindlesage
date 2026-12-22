@@ -1,0 +1,17 @@
+[
+  {
+    "video": "footage/example-bay-3-morning.mp4",
+    "region": "0,0.5,1,0.5",
+    "events": [
+      {"start_s": 120.0, "end_s": 300.0, "kind": "leak"},
+      {"start_s": 40.0, "end_s": 46.0, "kind": "distractor"}
+    ]
+  },
+  {
+    "video": "footage/example-bay-3-lights-off.mp4",
+    "region": "0,0.5,1,0.5",
+    "events": [
+      {"start_s": 15.0, "end_s": 20.0, "kind": "distractor"}
+    ]
+  }
+]

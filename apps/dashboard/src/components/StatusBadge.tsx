@@ -1,6 +1,9 @@
+import type { Anomaly, SpeedStatus } from "../api";
+import { SPEED_LABELS } from "../format";
+
 // Status is never shown by colour alone: every badge has an icon and a label.
 
-type Tone = "good" | "warning" | "serious" | "critical" | "neutral";
+export type Tone = "good" | "warning" | "serious" | "critical" | "neutral";
 
 const ICONS: Record<Tone, string> = {
   good: "✓",
@@ -22,9 +25,28 @@ export function Badge({ tone, label, title }: { tone: Tone; label: string; title
   );
 }
 
-export function AlarmBadge({ alarm }: { alarm: boolean | null }) {
-  if (alarm === null) return <Badge tone="neutral" label="No data" />;
-  return alarm ? <Badge tone="critical" label="Anomaly alarm" /> : <Badge tone="good" label="Normal" />;
+/** "Normal" only when both the detector and the speed check have looked and found nothing. */
+export function AlarmBadge({ anomaly }: { anomaly: Anomaly | null }) {
+  if (!anomaly) return <Badge tone="neutral" label="No data" />;
+  const speed = SPEED_LABELS[anomaly.speed.status];
+  if (anomaly.alarm) return <Badge tone="critical" label={anomaly.detector_alarm ? "Anomaly alarm" : speed} />;
+  if (anomaly.speed.status === "ok") return <Badge tone="good" label="Normal" />;
+  return <Badge tone="neutral" label={`No alarm · ${speed.charAt(0).toLowerCase()}${speed.slice(1)}`} />;
+}
+
+const SPEED_TONES: Partial<Record<SpeedStatus, Tone>> = {
+  ok: "good",
+  drift: "critical",
+  not_reached: "critical",
+  not_assessed: "warning",
+};
+
+export function SpeedBadge({ status }: { status: SpeedStatus }) {
+  return <Badge tone={SPEED_TONES[status] ?? "neutral"} label={SPEED_LABELS[status]} />;
+}
+
+export function ExperimentalBadge() {
+  return <Badge tone="warning" label="Experimental" />;
 }
 
 const RISK: Record<string, [Tone, string]> = {

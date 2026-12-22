@@ -1,10 +1,28 @@
 import { useState } from "react";
-import type { CreatedRecommendation, MachineDetail, MachineStatus, Reading, RecommendationSummary } from "../api";
+import type {
+  CreatedRecommendation,
+  MachineDetail,
+  MachineStatus,
+  Reading,
+  RecommendationSummary,
+  SpeedCheck,
+} from "../api";
 import { LineChart, type Point } from "../components/LineChart";
 import { RecommendationPanel } from "../components/RecommendationPanel";
 import { SoundCheck } from "../components/SoundCheck";
-import { AlarmBadge, RiskBadge } from "../components/StatusBadge";
-import { deviationText, featureLabel, fmtDateTime, fmtNumber, fmtTime, humanize, plural, powerKw, tempRise } from "../format";
+import { AlarmBadge, RiskBadge, SpeedBadge } from "../components/StatusBadge";
+import {
+  deviationText,
+  featureLabel,
+  fmtDateTime,
+  fmtNumber,
+  fmtTime,
+  humanize,
+  plural,
+  powerKw,
+  sentence,
+  tempRise,
+} from "../format";
 import { usePolling, useSession } from "../session";
 
 const SERIES: { title: string; unit: string; digits: number; value: (r: Reading) => number }[] = [
@@ -21,6 +39,48 @@ interface Data {
   status: MachineStatus;
   readings: Reading[];
   recent: RecommendationSummary[];
+}
+
+const rpm = (value: number | null | undefined) => (value == null ? "Not reported" : `${fmtNumber(value, 0)} rpm`);
+
+function SpeedSection({
+  speed,
+  reading,
+  includesOverride,
+}: {
+  speed: SpeedCheck;
+  reading: Reading | null;
+  includesOverride: boolean | null;
+}) {
+  return (
+    <section className={`card${speed.alarm ? " alert" : ""}`} aria-labelledby="speed-heading">
+      <div className="spread">
+        <h2 id="speed-heading">Spindle speed check</h2>
+        <SpeedBadge status={speed.status} />
+      </div>
+      <p style={{ margin: "4px 0 0" }}>
+        {speed.status === "not_assessed" && <strong>Speed drift is not being checked. </strong>}
+        {sentence(speed.reason)}
+      </p>
+      <dl className="kv num">
+        <dt>Measured</dt>
+        <dd>{rpm(reading?.rotational_speed_rpm)}</dd>
+        <dt>Commanded</dt>
+        <dd>{rpm(reading?.commanded_speed_rpm)}</dd>
+        {speed.deviation_percent !== null && (
+          <>
+            <dt>Difference</dt>
+            <dd>
+              {speed.deviation_percent > 0 ? "+" : ""}
+              {fmtNumber(speed.deviation_percent)}%
+            </dd>
+          </>
+        )}
+        <dt>Override included</dt>
+        <dd>{includesOverride == null ? "Not recorded" : includesOverride ? "Yes" : "No"}</dd>
+      </dl>
+    </section>
+  );
 }
 
 export function MachineView({ machineId }: { machineId: string }) {
@@ -75,10 +135,18 @@ export function MachineView({ machineId }: { machineId: string }) {
             <span className="mono">{machine.machine_id}</span> · {machine.model} · {machine.location}
           </p>
         </div>
-        <AlarmBadge alarm={anomaly ? anomaly.alarm : null} />
+        <AlarmBadge anomaly={anomaly} />
       </div>
 
-      {anomaly?.alarm && (
+      {anomaly && (
+        <SpeedSection
+          speed={anomaly.speed}
+          reading={status.latest_reading}
+          includesOverride={machine.command_includes_override}
+        />
+      )}
+
+      {anomaly?.detector_alarm && (
         <section className="card alert" aria-labelledby="alarm-heading">
           <h2 id="alarm-heading">Anomaly alarm</h2>
           <p className="secondary">
@@ -157,6 +225,7 @@ export function MachineView({ machineId }: { machineId: string }) {
                     {s.title} ({s.unit})
                   </th>
                 ))}
+                <th className="num">Commanded speed (rpm)</th>
               </tr>
             </thead>
             <tbody>
@@ -171,6 +240,9 @@ export function MachineView({ machineId }: { machineId: string }) {
                         {fmtNumber(s.value(r), s.digits)}
                       </td>
                     ))}
+                    <td className="num">
+                      {r.commanded_speed_rpm == null ? "not reported" : fmtNumber(r.commanded_speed_rpm, 0)}
+                    </td>
                   </tr>
                 ))}
             </tbody>

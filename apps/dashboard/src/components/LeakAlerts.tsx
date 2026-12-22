@@ -1,75 +1,171 @@
 import { useEffect, useRef, useState } from "react";
-import type { CameraState, LeakAlert, LeakOverview } from "../api";
-import { fmtDateTime } from "../format";
-import { usePolling, useSession } from "../session";
+import { useAlarm } from "../alarm";
+import { ApiError, type Camera, type CameraState, type LeakAlert, type LeakOverview } from "../api";
+import { fmtClock, fmtDateTime } from "../format";
+import { usePolling, useSession, useStale } from "../session";
+import { ExperimentalBadge, type Tone } from "./StatusBadge";
 
-const CAMERA_TEXT: Record<CameraState, string> = {
-  learning: "learning the dry floor",
-  clear: "watching, floor looks normal",
-  changed: "watching, something changed",
-  alert: "leak alert",
-  view_blocked: "view blocked or camera moved",
-  no_video: "no video",
-  offline: "offline",
-};
-const NOT_WATCHING: CameraState[] = ["view_blocked", "no_video", "offline"];
+export const NOT_LIVE_VIDEO = "Simulated or recorded video, not live";
 
-/** Three short beeps. Browsers allow this only after the user has clicked on the page. */
-function beep() {
-  try {
-    const audio = new AudioContext();
-    [0, 0.3, 0.6].forEach((at) => {
-      const tone = audio.createOscillator();
-      tone.frequency.value = 880;
-      tone.connect(audio.destination);
-      tone.start(audio.currentTime + at);
-      tone.stop(audio.currentTime + at + 0.18);
-    });
-    setTimeout(() => void audio.close(), 1500);
-  } catch {
-    // No sound available; the banner still shows.
-  }
+interface CameraText {
+  tone: Tone;
+  label: string;
+  text: string;
 }
 
-function Alert({ alert, onDone }: { alert: LeakAlert; onDone: () => void }) {
-  const { client, can } = useSession();
+const NOT_WATCHED = "Leaks are NOT being watched here.";
+const CAMERA: Record<CameraState, CameraText> = {
+  learning: {
+    tone: "neutral",
+    label: "Learning the floor",
+    text: "Leaks are not watched until the dry floor is learned.",
+  },
+  clear: { tone: "good", label: "Watching", text: "" }, // see describeCamera
+  changed: { tone: "warning", label: "Watching, something changed", text: "Something on the floor looks different." },
+  alert: { tone: "critical", label: "Leak reported", text: "The camera has reported a possible leak." },
+  view_blocked: {
+    tone: "critical",
+    label: "View blocked, not watching",
+    text: `${NOT_WATCHED} Uncover the lens or restore the lights. If the floor is dry, restart the watcher.`,
+  },
+  no_video: {
+    tone: "critical",
+    label: "No video, not watching",
+    text: `${NOT_WATCHED} Check the camera and its connection.`,
+  },
+  offline: {
+    tone: "critical",
+    label: "Offline, not watching",
+    text: `${NOT_WATCHED} The watcher has stopped reporting; check that it is running.`,
+  },
+};
+
+export function describeCamera(camera: Camera): CameraText {
+  const view = CAMERA[camera.state];
+  if (camera.state !== "clear") return view;
+  const learned = camera.learned_utc ? ` at ${fmtClock(camera.learned_utc)}` : " (time not reported)";
+  return { ...view, text: `No change since the floor was learned${learned}.` };
+}
+
+/** Emergencies first. */
+export const openAlerts = (data: LeakOverview | null) =>
+  (data?.alerts ?? [])
+    .filter((a) => a.status === "open")
+    .sort((a, b) => Number(b.severity === "emergency") - Number(a.severity === "emergency"));
+
+export const isRinging = (data: LeakOverview | null) => openAlerts(data)[0]?.severity === "emergency";
+
+export function useLeaks() {
+  const { client } = useSession();
+  const poll = usePolling<LeakOverview>(() => client.leakAlerts(), "leaks", 5000);
+  return { ...poll, lost: useStale(poll.updatedAt) };
+}
+
+/** The part that is read out. Keep out anything that changes between polls, or it is read out again. */
+export function AlertMessage({ alert }: { alert: LeakAlert }) {
+  const emergency = alert.severity === "emergency";
+  return (
+    <div role="alert" className="alert-message">
+      <h2>
+        {emergency ? "▲ Emergency: possible leak at " : "! Check the floor at "}
+        <a href={`#/machines/${encodeURIComponent(alert.machine_id)}`}>{alert.machine_id}</a>
+      </h2>
+      {alert.simulated && <strong>{NOT_LIVE_VIDEO}</strong>}
+      <p>
+        {emergency
+          ? "The camera sees a patch on the floor that is spreading. Send someone now and follow the site's spill procedure."
+          : "Something has stayed on the floor for a while. It is not spreading."}
+      </p>
+    </div>
+  );
+}
+
+const PICTURES = [
+  ["latest", "Latest picture"],
+  ["first", "First picture"],
+] as const;
+
+/** Only mounted for roles that may open the pictures. */
+function LeakPicture({ alert }: { alert: LeakAlert }) {
+  const { client } = useSession();
+  const [which, setWhich] = useState<"latest" | "first">("latest");
   const [picture, setPicture] = useState<string | null>(null);
-  const [note, setNote] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  // The first picture never changes, so an update does not need to load it again.
+  const version = which === "latest" ? alert.updated_utc : "";
 
   useEffect(() => {
     let current = true;
-    client.leakSnapshot(alert.id).then(
-      (r) => current && setPicture(r.jpeg),
-      () => {},
+    client.leakSnapshot(alert.id, which).then(
+      (r) => {
+        if (!current) return;
+        setPicture(r.jpeg);
+        setProblem(null);
+      },
+      (e: Error) => {
+        if (!current) return;
+        const missing = e instanceof ApiError && e.status === 404;
+        setPicture(null);
+        setProblem(missing ? "There is no picture, or it has been deleted." : `The picture cannot be loaded: ${e.message}`);
+      },
     );
     return () => {
       current = false;
     };
-  }, [client, alert.id, alert.updated_utc]);
+  }, [client, alert.id, which, version]);
 
+  const choose = (id: "latest" | "first") => {
+    if (id === which) return;
+    setPicture(null);
+    setProblem(null);
+    setWhich(id);
+  };
+
+  return (
+    <div style={{ display: "grid", gap: 6, flex: "0 1 320px", alignContent: "start" }}>
+      <div className="tabs" role="group" aria-label="Which picture">
+        {PICTURES.map(([id, label]) => (
+          <button key={id} aria-pressed={which === id} onClick={() => choose(id)}>
+            {label}
+          </button>
+        ))}
+      </div>
+      {picture && (
+        <img
+          src={`data:image/jpeg;base64,${picture}`}
+          alt={`${which === "latest" ? "Latest" : "First"} camera picture of the watched floor`}
+          style={{ width: "100%", borderRadius: 6 }}
+        />
+      )}
+      {problem && <p className="secondary small">{problem}</p>}
+    </div>
+  );
+}
+
+function Alert({ alert, notice, onDone }: { alert: LeakAlert; notice: string; onDone: () => void }) {
+  const { client, can } = useSession();
+  const [note, setNote] = useState("");
+  const [error, setError] = useState<string | null>(null);
   const emergency = alert.severity === "emergency";
   const acknowledge = () =>
     client.acknowledgeLeak(alert.id, note).then(onDone, (e: Error) => setError(e.message));
 
   return (
-    <section className="card alert" role="alert" style={{ borderWidth: emergency ? 3 : 1 }}>
+    <section
+      className="card alert"
+      aria-label={`Leak alert at ${alert.machine_id}`}
+      style={{ borderWidth: emergency ? 3 : 1 }}
+    >
       <div className="spread">
         <div style={{ display: "grid", gap: 6, flex: "1 1 320px" }}>
-          <h2>
-            {emergency ? "▲ Emergency: possible leak at " : "! Check the floor at "}
-            <a href={`#/machines/${alert.machine_id}`}>{alert.machine_id}</a>
-          </h2>
-          {alert.simulated && <strong>Simulated camera, not a real leak</strong>}
-          <p style={{ margin: 0 }}>
-            {emergency
-              ? "The camera sees a patch on the floor that is spreading. Send someone now and follow the site's spill procedure."
-              : "Something has stayed on the floor for a while. It is not spreading."}
-          </p>
-          <p className="secondary small" style={{ margin: 0 }}>
+          <AlertMessage alert={alert} />
+          <p className="secondary small">
             First seen {fmtDateTime(alert.created_utc)} · covers {alert.area_percent}% of the watched area · SpindleSage
             has not stopped the machine
           </p>
+          <div className="row small secondary">
+            <ExperimentalBadge /> {notice}
+          </div>
           {can("complete_action") && (
             <div className="row">
               <input
@@ -84,53 +180,115 @@ function Alert({ alert, onDone }: { alert: LeakAlert; onDone: () => void }) {
               </button>
             </div>
           )}
-          {error && <p className="error">{error}</p>}
+          {error && (
+            <p className="error" role="alert">
+              {error}
+            </p>
+          )}
         </div>
-        {picture && (
-          <img
-            src={`data:image/jpeg;base64,${picture}`}
-            alt="Camera picture of the watched floor"
-            style={{ maxWidth: 320, width: "100%", borderRadius: 6 }}
-          />
+        {can("complete_action") ? (
+          <LeakPicture alert={alert} />
+        ) : (
+          <p className="secondary small">
+            Only technicians and maintenance leads can open the camera pictures, because they can show people.
+          </p>
         )}
       </div>
     </section>
   );
 }
 
-/** Shown above every page, so an emergency is seen wherever the user is. */
-export function LeakAlerts() {
-  const { client } = useSession();
-  const { data, error, reload } = usePolling<LeakOverview>(() => client.leakAlerts(), "leaks", 5000);
-  const heard = useRef(new Set<string>());
-  const open = data?.alerts.filter((a) => a.status === "open") ?? [];
+function CameraRow({ camera, onRetired }: { camera: Camera; onRetired: () => void }) {
+  const { client, can } = useSession();
+  const [asking, setAsking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const { tone, label, text } = describeCamera(camera);
 
   useEffect(() => {
-    const fresh = open.filter((a) => a.severity === "emergency" && !heard.current.has(a.id));
-    fresh.forEach((a) => heard.current.add(a.id));
-    if (fresh.length) beep();
-  }, [open]);
+    if (asking) cancel.current?.focus();
+  }, [asking]);
+
+  const retire = () =>
+    client.retireCamera(camera.machine_id).then(onRetired, (e: Error) => {
+      setAsking(false);
+      setError(e.message);
+      onRetired(); // someone else may have retired it already
+    });
+
+  return (
+    <li className="small">
+      <div className="row">
+        <span className={tone === "critical" ? "error" : "secondary"} style={{ flex: "1 1 24em" }}>
+          <strong>
+            {tone === "critical" && "! "}Camera at {camera.machine_id}: {label}.
+          </strong>{" "}
+          {text}
+          {camera.simulated && ` ${NOT_LIVE_VIDEO}.`}
+        </span>
+        {can("manage_alerts") && !asking && (
+          <button onClick={() => setAsking(true)} aria-label={`Retire camera at ${camera.machine_id}`}>
+            Retire camera
+          </button>
+        )}
+      </div>
+      {asking && (
+        <div className="next-step" role="group" aria-label={`Retire camera at ${camera.machine_id}?`}>
+          <p style={{ margin: "0 0 8px" }}>
+            Leaks at {camera.machine_id} will no longer be watched until the watcher reports again. A watcher that is
+            still running brings the camera back.
+          </p>
+          <div className="row">
+            <button className="danger" onClick={retire}>
+              Retire, stop watching for leaks
+            </button>
+            <button ref={cancel} onClick={() => setAsking(false)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </li>
+  );
+}
+
+/** Shown above every page, so an emergency is seen wherever the user is. */
+export function LeakAlerts() {
+  const { data, error, reload, lost } = useLeaks();
+  const ringing = isRinging(data);
+  const { sound, test } = useAlarm(ringing);
 
   return (
     <>
-      {error && (
+      {(lost || error) && (
         <p className="error" role="alert">
-          Leak alerts cannot be loaded: {error}
+          {lost ? "Connection lost. Leak alerts and cameras are not live." : `Leak alerts cannot be loaded: ${error}`}
         </p>
       )}
-      {open.map((a) => (
-        <Alert key={a.id} alert={a} onDone={reload} />
-      ))}
-      {data && data.cameras.length > 0 && (
-        <p className="secondary small" style={{ margin: 0 }}>
-          {data.cameras.map((c) => (
-            <span key={c.machine_id} className={NOT_WATCHING.includes(c.state) ? "error" : ""}>
-              {NOT_WATCHING.includes(c.state) && "! Not watching for leaks. "}
-              Camera at {c.machine_id}
-              {c.simulated && " (simulated)"}: {CAMERA_TEXT[c.state]}.{" "}
-            </span>
-          ))}
-        </p>
+      {ringing && sound === "blocked" && (
+        <div className="row next-step">
+          <strong>The browser is blocking the alarm sound.</strong>
+          <button onClick={test}>Turn sound on</button>
+        </div>
+      )}
+      {data && openAlerts(data).map((a) => <Alert key={a.id} alert={a} notice={data.notice} onDone={reload} />)}
+      {/* Without a live answer, an old "no change" must not stay on the screen. */}
+      {data && !lost && !error && data.cameras.length > 0 && (
+        <section aria-label="Leak cameras" style={{ display: "grid", gap: 6 }}>
+          <div className="row small secondary">
+            <strong>Leak cameras</strong> <ExperimentalBadge /> {data.notice}
+          </div>
+          <ul className="plain">
+            {data.cameras.map((c) => (
+              <CameraRow key={c.machine_id} camera={c} onRetired={reload} />
+            ))}
+          </ul>
+        </section>
       )}
     </>
   );

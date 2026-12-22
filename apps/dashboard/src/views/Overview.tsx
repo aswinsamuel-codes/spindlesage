@@ -1,6 +1,6 @@
 import type { Machine, MachineStatus } from "../api";
 import { AlarmBadge } from "../components/StatusBadge";
-import { deviationText, featureLabel, fmtDateTime, fmtNumber, plural, powerKw, tempRise } from "../format";
+import { deviationText, featureLabel, fmtDateTime, fmtNumber, plural, powerKw, sentence, tempRise } from "../format";
 import { usePolling, useSession } from "../session";
 
 interface Row {
@@ -26,7 +26,7 @@ export function Overview() {
           <h1>Machines</h1>
           <p className="secondary">
             {data
-              ? `${plural(data.length, "machine")} · ${alarms} with an active anomaly alarm · ${plural(pending, "action")} awaiting approval`
+              ? `${plural(data.length, "machine")} · ${alarms} with an active alarm · ${plural(pending, "action")} awaiting approval`
               : "Loading the cell…"}
           </p>
         </div>
@@ -54,9 +54,10 @@ export function Overview() {
                     <h2>{machine.name}</h2>
                     <span className="muted small mono">{machine.machine_id}</span>
                   </div>
-                  <AlarmBadge alarm={anomaly ? anomaly.alarm : null} />
+                  <AlarmBadge anomaly={anomaly} />
                 </div>
-                {anomaly?.alarm && anomaly.top_features[0] && (
+                {anomaly?.speed.alarm && <p style={{ margin: "8px 0 0" }}>{sentence(anomaly.speed.reason)}</p>}
+                {anomaly?.detector_alarm && anomaly.top_features[0] && (
                   <p style={{ margin: "8px 0 0" }}>
                     <strong>{featureLabel(anomaly.top_features[0].feature)}</strong> is{" "}
                     {deviationText(anomaly.top_features[0])}.

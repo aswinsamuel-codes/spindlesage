@@ -3,7 +3,7 @@ import type { AcousticProvider, AcousticResult, Measurements } from "../api";
 import { MAX_SECONDS, record, toBase64, toWav } from "../audio";
 import { humanize } from "../format";
 import { useSession } from "../session";
-import { Badge } from "./StatusBadge";
+import { Badge, ExperimentalBadge } from "./StatusBadge";
 
 interface Clip {
   base64: string;
@@ -167,10 +167,13 @@ export function SoundCheck({ machineId }: { machineId: string }) {
   return (
     <section className="card" aria-labelledby="sound-heading" style={{ display: "grid", gap: 12 }}>
       <div>
-        <h2 id="sound-heading">Sound check</h2>
+        <div className="row">
+          <h2 id="sound-heading">Sound check</h2>
+          <ExperimentalBadge />
+        </div>
         <p className="secondary small" style={{ margin: 0 }}>
-          Experimental. Record the machine from the same spot each time. A healthy recording to compare with makes the
-          result much more useful. Recordings are not stored, so save the ones you want to keep.
+          Record the machine from the same spot each time. A healthy recording to compare with makes the result much
+          more useful. Recordings are not stored, so save the ones you want to keep.
         </p>
       </div>
       <div className="grid">
@@ -202,7 +205,7 @@ export function SoundCheck({ machineId }: { machineId: string }) {
         .filter((p) => p.unavailable)
         .map((p) => (
           <p key={p.id} className="muted small" style={{ margin: 0 }}>
-            {p.label}: {p.unavailable}
+            {p.unavailable?.startsWith(p.label) ? p.unavailable : `${p.label}: ${p.unavailable}`}
           </p>
         ))}
       {error && (
@@ -212,6 +215,9 @@ export function SoundCheck({ machineId }: { machineId: string }) {
       )}
       {result && (
         <div role="status" style={{ display: "grid", gap: 12 }}>
+          <p className="secondary small" style={{ margin: 0 }}>
+            {result.notice}
+          </p>
           {result.error && <p className="error">No AI assessment: {result.error}. The measurements are below.</p>}
           {result.assessment && verdict && (
             <>
@@ -230,6 +236,12 @@ export function SoundCheck({ machineId }: { machineId: string }) {
                 An AI opinion that has not been validated on real machines. It opens no action; a person must check.
               </p>
             </>
+          )}
+          {result.usage && (
+            <p className="muted small" style={{ margin: 0 }}>
+              AI usage: {result.usage.input_tokens ?? "unknown"} tokens in, {result.usage.output_tokens ?? "unknown"} out
+              {result.usage.served_model && ` (${result.usage.served_model})`}
+            </p>
           )}
           {result.measurements.warnings.map((w) => (
             <p key={w} className="next-step small">

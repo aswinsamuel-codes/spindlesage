@@ -9,6 +9,11 @@ places that look different and stay different are measured:
 People walking past do not stay, so they are ignored. This has been tested on simulated
 scenes only. It cannot see clear liquid that leaves the floor looking the same, mist, gas,
 or anything outside the picture, and it does not replace a certified leak detector.
+
+Lights going out, a covered lens and a flood that fills the view can look the same. Then it
+says "view_blocked" and stops learning until the dry floor is back. It can still miss a slow,
+even darkening of the whole view, and a cover as bright as a floor that has no pattern. A leak
+that is already there while it learns is learned as dry.
 """
 
 from __future__ import annotations
@@ -34,6 +39,12 @@ class LeakConfig:
     static_s: float = 60.0
     blocked_area: float = 0.6
     adapt: float = 0.005  # how fast the dry picture follows slow light changes
+    # Judgement, checked on simulated scenes only.
+    max_light_jump: float = 0.15  # brightness against its slowly followed level
+    light_per_s: float = 0.01  # how fast that level may move; faster hides a 15 s flood
+    min_match: float = 0.5  # correlation with the dry floor's own pattern
+    min_pattern: float = 4.0  # grey levels; a plainer floor has no pattern to compare
+    recover_s: float = 5.0  # the dry floor must be back this long before it counts
 
     def __post_init__(self) -> None:
         if not 0 < self.min_area < self.blocked_area <= 1:
@@ -77,6 +88,10 @@ class LeakDetector:
         self._first_seen: float | None = None
         self._alerted: Severity | None = None
         self._alerted_area = 0.0
+        self._light = 1.0
+        self._last = 0.0
+        self._unsure = False
+        self._sure_since: float | None = None
 
     def update(self, frame: np.ndarray, now: float) -> Observation:
         small = shrink(frame)
@@ -95,18 +110,46 @@ class LeakDetector:
         self._changed_since[~changed] = np.nan
         lasting = now - self._changed_since >= config.persist_s  # NaN compares as False
         area = float(lasting.mean())
-        self._remember(area, now)
+        percent = round(100 * area, 2)
 
+        elapsed, self._last = min(now - self._last, 1.0), now  # a video gap proves nothing
+        if self._is_unsure(level, changed, gain, now):
+            self._areas.clear()
+            return Observation("alert" if self._alerted else "view_blocked", percent)
+
+        step = config.light_per_s * elapsed
+        self._light += float(np.clip(gain - self._light, -step, step))
         quiet = ~changed
         self._dry[quiet] += config.adapt * (small[quiet] - self._dry[quiet])
 
-        percent = round(100 * area, 2)
+        self._remember(area, now)
         alert = self._judge(area, now)
         if alert or self._alerted:
             return Observation("alert", percent, alert)
-        if changed.mean() > config.blocked_area or not 0.2 < gain < 5:
-            return Observation("view_blocked", percent)
-        return Observation("changed" if area >= config.min_area else "clear", percent)
+        # Not only lasting changes: until it is known what this is, the floor is not "clear".
+        return Observation("changed" if changed.mean() >= config.min_area else "clear", percent)
+
+    def _is_unsure(self, level: np.ndarray, changed: np.ndarray, gain: float, now: float) -> bool:
+        config = self.config
+        if (
+            abs(gain - self._light) > config.max_light_jump * self._light
+            or not 0.2 < gain < 5
+            or changed.mean() > config.blocked_area
+            or not self._pattern_matches(level, ~changed)
+        ):
+            self._unsure, self._sure_since = True, None
+        elif self._unsure:
+            self._sure_since = now if self._sure_since is None else self._sure_since
+            self._unsure = now - self._sure_since < config.recover_s
+        return self._unsure
+
+    def _pattern_matches(self, level: np.ndarray, same: np.ndarray) -> bool:
+        dry, seen = self._dry[same], level[same]
+        if dry.std() <= self.config.min_pattern:
+            return True
+        spread = float(dry.std() * seen.std())
+        match = float(((dry - dry.mean()) * (seen - seen.mean())).mean())
+        return match >= self.config.min_match * spread and spread > 0
 
     def _learn(self, small: np.ndarray, now: float) -> Observation:
         self._start = now if self._start is None else self._start
@@ -116,6 +159,7 @@ class LeakDetector:
         self._dry = np.median(np.stack(self._learning), axis=0)
         self._changed_since = np.full(self._dry.shape, np.nan)
         self._learning.clear()
+        self._last = now
         return Observation("clear", 0.0)
 
     def _remember(self, area: float, now: float) -> None:

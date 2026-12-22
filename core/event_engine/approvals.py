@@ -28,12 +28,16 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from core.event_engine.roles import Permission, Principal
 from core.event_engine.store import OperationsStore
 from intelligence.agent.agent import AgentResult
 from intelligence.agent.schema import OPERATIONAL_ACTIONS
 from intelligence.evaluation.provenance import json_default
+
+if TYPE_CHECKING:
+    from core.event_engine.notifications import Outbox
 
 
 class ApprovalStatus(StrEnum):
@@ -76,6 +80,7 @@ class ApprovalService:
         self.store = store
         self.ttl = ttl
         self.clock = clock
+        self.outbox: Outbox | None = None  # set by the API
 
     @staticmethod
     def _require(principal: Principal, permission: Permission) -> None:
@@ -85,9 +90,12 @@ class ApprovalService:
             )
 
     def record_recommendation(
-        self, result: AgentResult, principal: Principal, mode: str
+        self, result: AgentResult, principal: Principal, mode: str, simulated: bool = False
     ) -> tuple[str, list[dict]]:
-        """Persist an agent result and open one approval request per operational action."""
+        """Persist an agent result and open one approval request per operational action.
+
+        simulated only labels the phone alert for an immediate action.
+        """
         self._require(principal, Permission.REQUEST_RECOMMENDATION)
         now = self.clock()
         recommendation_id = str(uuid.uuid4())
@@ -126,7 +134,7 @@ class ApprovalService:
                     "mode": mode,
                 },
             )
-            approval_ids = []
+            approval_ids, immediate = [], False
             for index, action in enumerate(rec.actions):
                 if action.action_type not in OPERATIONAL_ACTIONS:
                     continue
@@ -163,8 +171,23 @@ class ApprovalService:
                     },
                 )
                 approval_ids.append(approval_id)
+                immediate = immediate or action.urgency == "immediate"
+            if immediate and self.outbox:
+                self.outbox.enqueue(
+                    conn,
+                    f"rec:{recommendation_id}",
+                    kind="recommendation",
+                    machine_id=rec.machine_id,
+                    severity="urgent",
+                    simulated=simulated,
+                    subject_id=recommendation_id,
+                    now=now,
+                )
 
         return recommendation_id, [self.store.get_approval(a) for a in approval_ids]
+
+    def count_pending(self, machine_id: str) -> int:
+        return self.store.count_pending_approvals(machine_id, _iso(self.clock()))
 
     def _load_pending(self, conn, approval_id: str, now: datetime) -> dict:
         approval = self.store.get_approval(approval_id, conn)

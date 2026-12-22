@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ApiClient, type Me } from "./api";
 
 // The API key lives in sessionStorage: it survives a reload but is cleared
@@ -57,27 +57,35 @@ interface PollState<T> {
   data: T | null;
   error: string | null;
   loading: boolean;
+  /** When the request that brought `data` was sent (ms), so `data` is no older than this. */
+  updatedAt: number | null;
 }
+
+const NOTHING_YET = { data: null, error: null, loading: true, updatedAt: null };
 
 /**
  * Load data now and every `intervalMs` (0 disables refresh). `key` identifies
  * what is being loaded; when it changes the data is reset and loaded again.
  */
 export function usePolling<T>(load: () => Promise<T>, key: string, intervalMs = 15000) {
-  const [state, setState] = useState<PollState<T>>({ data: null, error: null, loading: true });
+  const [state, setState] = useState<PollState<T>>(NOTHING_YET);
   const [tick, setTick] = useState(0);
   const reload = useCallback(() => setTick((t) => t + 1), []);
 
   useEffect(() => {
-    setState({ data: null, error: null, loading: true });
+    setState(NOTHING_YET);
   }, [key]);
 
   useEffect(() => {
     let cancelled = false;
+    let newest = 0;
     const run = () => {
+      const sent = Date.now();
       load()
         .then((data) => {
-          if (!cancelled) setState({ data, error: null, loading: false });
+          if (cancelled || sent < newest) return; // a slow old reply must not replace a newer one
+          newest = sent;
+          setState({ data, error: null, loading: false, updatedAt: sent });
         })
         .catch((err: Error) => {
           if (!cancelled) setState((s) => ({ ...s, error: err.message, loading: false }));
@@ -94,4 +102,18 @@ export function usePolling<T>(load: () => Promise<T>, key: string, intervalMs = 
   }, [key, tick, intervalMs]);
 
   return { ...state, reload };
+}
+
+/** True once nothing newer than `limitMs` has arrived, also when the first reply never comes. */
+export function useStale(updatedAt: number | null, limitMs = 15000): boolean {
+  const opened = useRef(Date.now());
+  const [stale, setStale] = useState(false);
+  useEffect(() => {
+    const left = (updatedAt ?? opened.current) + limitMs - Date.now();
+    setStale(left <= 0);
+    if (left <= 0) return;
+    const timer = window.setTimeout(() => setStale(true), left);
+    return () => window.clearTimeout(timer);
+  }, [updatedAt, limitMs]);
+  return stale;
 }

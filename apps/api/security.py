@@ -15,6 +15,7 @@ from collections import defaultdict, deque
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 log = logging.getLogger("spindlesage.security")
 
@@ -63,6 +64,59 @@ class FailedAuthThrottle:
         with self._lock:
             now = self.clock()
             self._prune(client, now).append(now)
+
+
+class RateLimit:
+    """At most `limit` calls per key in a sliding window. In memory, so a restart resets it."""
+
+    def __init__(self, limit: int, window_s: float, clock=time.monotonic):
+        self.limit, self.window_s, self.clock = limit, window_s, clock
+        self._calls: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def allow(self, key: str = "") -> bool:
+        with self._lock:
+            now, calls = self.clock(), self._calls[key]
+            while calls and now - calls[0] >= self.window_s:
+                calls.popleft()
+            if len(calls) >= self.limit:
+                return False
+            calls.append(now)
+            return True
+
+
+class BodyLimitMiddleware:
+    """Reads the body before the app does, and stops at the limit.
+
+    The Content-Length check in SecurityMiddleware cannot see the size of a chunked body.
+    """
+
+    def __init__(self, app: ASGIApp, max_body_bytes: int = MAX_BODY_BYTES):
+        self.app, self.max_body_bytes = app, max_body_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        body, more = bytearray(), True
+        while more:
+            message = await receive()
+            if message["type"] != "http.request":
+                # The client left before sending everything, so nobody reads this answer.
+                await JSONResponse({"detail": "Incomplete"}, 400)(scope, receive, send)
+                return
+            body += message.get("body", b"")
+            more = message.get("more_body", False)
+            if len(body) > self.max_body_bytes:
+                response = JSONResponse({"detail": "Request body too large"}, status_code=413)
+                await response(scope, receive, send)
+                return
+        waiting: list[Message] = [{"type": "http.request", "body": bytes(body)}]
+
+        async def replay() -> Message:
+            return waiting.pop() if waiting else await receive()
+
+        await self.app(scope, replay, send)
 
 
 class SecurityMiddleware(BaseHTTPMiddleware):

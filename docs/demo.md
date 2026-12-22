@@ -2,6 +2,8 @@
 
 A three-minute walkthrough: a machine overheats, the agent explains what it found, and a person decides what happens. All data is simulated.
 
+The demo never calls a paid AI and never sends phone alerts, whatever `SPINDLESAGE_*` variables are set. It uses the free rule engine, a temporary database and throwaway keys.
+
 ## Before you start
 
 Build the dashboard once, and again whenever its code changes:
@@ -35,7 +37,7 @@ It prints the dashboard address and two temporary keys: one for Alice, a technic
 
 - **Is this an LLM?** Not in this demo. It uses the rule-based engine, which is free and repeatable. A Claude engine is built in, but it hasn't been evaluated yet.
 - **Is the data real?** No. Telemetry comes from a simulator, and the failure-risk model is trained on the synthetic AI4I 2020 dataset.
-- **How good is it?** On 100 simulated cases the rule engine was right 91% of the time and detected 78% of faults. It is weak on speed drift. See the [experiment log](../research/experiment-log.md).
+- **How good is it?** On 100 simulated cases the rule engine was right 91% of the time and detected 78% of faults. Without the commanded speed it misses speed drift. With it, simulated drifts are found, but the simulator's drift is exactly what the rule looks for, so that result says little about real spindles. See the [experiment log](../research/experiment-log.md).
 - **What happens if the agent invents a source?** A guard checks every citation. If one doesn't exist, the output is rejected and the rule engine takes over.
 
 ## Other scenarios
@@ -45,3 +47,15 @@ uv run python scripts/demo.py --scenario torque_spike
 ```
 
 Choose from `healthy`, `spindle_overheat`, `torque_spike`, `speed_drift` and `sensor_flatline`.
+
+### Speed drift
+
+```bash
+uv run python scripts/demo.py --scenario speed_drift
+```
+
+Open `cnc-sim-01`. The **Spindle speed check** shows the measured and commanded speed, the deviation in percent, and a "Speed drift" status. Ask for a recommendation: it proposes an inspection of the spindle drive at the next stop, citing `ANO-1` and the speed-control manual. Say: "It compares the speed the spindle was told to hold with the speed it runs at. On a real machine it only runs when we know the command includes the operator's override; otherwise it says it is not checking."
+
+## The wall screen
+
+In a third tab, sign in with either key and click **Wall screen**. It shows each machine and its leak camera in large text, for a screen on the workshop wall. On a real site, use a `viewer` key for it. The demo has no camera, so it shows "No leak camera".
