@@ -104,6 +104,9 @@ def test_python_packages_are_locked_and_without_dev_group() -> None:
         assert "--frozen" in sync and "--no-dev" in sync
     assert "--extra camera" not in " ".join(r for k, r in STAGES["deps-api"] if k == "RUN")
     assert "--extra camera" in " ".join(r for k, r in STAGES["deps-camera"] if k == "RUN")
+    # Company sign-in works in the API image once configured; the camera never needs it.
+    assert "--extra oidc" in " ".join(r for k, r in STAGES["deps-api"] if k == "RUN")
+    assert "--extra oidc" not in " ".join(r for k, r in STAGES["deps-camera"] if k == "RUN")
     # The API target takes the venv without the camera extra.
     assert ("COPY", "--from=deps-api /opt/venv /opt/venv") in STAGES["api"]
     assert ("COPY", "--from=deps-camera /opt/venv /opt/venv") in STAGES["camera"]
@@ -243,6 +246,7 @@ def test_env_example_has_no_values_for_secrets() -> None:
     secrets = (
         "SPINDLESAGE_TELEGRAM_BOT_TOKEN",
         "SPINDLESAGE_TELEGRAM_CHAT_ID",
+        "SPINDLESAGE_OIDC_CLIENT_SECRET",
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
         *CAMERA_VARIABLES,

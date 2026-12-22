@@ -11,7 +11,7 @@ Licences below come from the installed packages' own metadata and licence files 
 | `uv sync` (default) | Runtime packages **plus the `dev` group**, which includes asyncua (LGPL) and OpenCV with FFmpeg (LGPL) |
 | `uv sync --no-dev` | Runtime packages only: no asyncua, no OpenCV, no openai (35 packages on Linux) |
 | `uv sync --no-dev --extra camera` | Adds OpenCV with FFmpeg |
-| Docker `api` image | Runtime packages only |
+| Docker `api` image | Runtime packages plus the `openai` and `oidc` extras |
 | Docker `camera` image | Runtime packages plus OpenCV with FFmpeg |
 
 `uv.lock` holds 71 third-party Python packages in total.
@@ -51,6 +51,7 @@ Other runtime packages (httpx2, httpcore2, anyio, jiter, sniffio, idna, joblib, 
 |---|---|---|---|
 | `camera` | opencv-python-headless | Apache-2.0 (OpenCV); bundles FFmpeg (LGPL 2.1) | Camera leak watcher |
 | `openai` | openai | Apache-2.0 | OpenAI or compatible sound check |
+| `oidc` | PyJWT with `crypto` (cryptography Apache-2.0 OR BSD-3-Clause, cffi MIT-0, pycparser BSD-3-Clause) | MIT | Checks ID tokens for optional company sign-in. Only needed when `SPINDLESAGE_OIDC_ISSUER` is set: `uv sync --extra oidc` |
 | `opcua` | asyncua (with cryptography Apache-2.0 OR BSD-3-Clause, aiosqlite MIT, sortedcontainers Apache-2.0, pytz MIT) | LGPL-3.0-or-later | OPC UA simulator and collector |
 
 `certifi` (MPL-2.0) arrives with httpx, in the `dev` group only. MPL-2.0 allows use with Apache-2.0 code; changes to certifi's own files would have to stay MPL-2.0.
@@ -64,7 +65,7 @@ Other runtime packages (httpx2, httpcore2, anyio, jiter, sniffio, idna, joblib, 
 | certifi | MPL-2.0 | Certificates for httpx |
 | amqtt | MIT | In-process MQTT broker for tests |
 | ruff | MIT | Lint and format |
-| asyncua, opencv-python-headless, openai | as above | Tests of the optional parts |
+| asyncua, opencv-python-headless, openai, pyjwt | as above | Tests of the optional parts |
 
 ## Dashboard (npm)
 

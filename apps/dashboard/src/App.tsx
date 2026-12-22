@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
-import { ApiClient, ApiError, type Me } from "./api";
+import { ApiClient, ApiError, companySignInUrl, fetchAuthConfig, type AuthConfig, type Me } from "./api";
 import { LeakAlerts } from "./components/LeakAlerts";
 import { PhoneAlerts } from "./components/PhoneAlerts";
-import { SessionProvider, readStoredKey, storeKey, useSession } from "./session";
+import {
+  SessionProvider,
+  readSsoFlag,
+  readStoredKey,
+  signInErrorFromHash,
+  storeKey,
+  storeSsoFlag,
+  useSession,
+} from "./session";
 import { ApprovalsView } from "./views/Approvals";
 import { AuditView } from "./views/Audit";
 import { MachineView } from "./views/MachineDetail";
@@ -38,18 +46,52 @@ function useRoute(): Route {
   return useMemo(() => parseRoute(hash), [hash]);
 }
 
-function Login({ onSignIn, error }: { onSignIn: (key: string) => void; error: string | null }) {
+function Login({
+  onSignIn,
+  error,
+  config,
+}: {
+  onSignIn: (key: string) => void;
+  error: string | null;
+  config: AuthConfig | null;
+}) {
   const [key, setKey] = useState("");
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (key.trim()) onSignIn(key.trim());
   };
+  const company = config?.company_sign_in ? (config.provider_name ?? "company account") : null;
+  const peopleUseKeys = config?.key_signin_for_people !== false;
   return (
     <main>
       <section className="card login">
         <h1>SpindleSage</h1>
-        <p className="secondary">Maintenance operations dashboard. Sign in with your API key.</p>
+        <p className="secondary">
+          Maintenance operations dashboard.{" "}
+          {company ? "Sign in with your company account." : "Sign in with your API key."}
+        </p>
+        {company && (
+          <a className="button primary" href={companySignInUrl()} onClick={() => storeSsoFlag(true)}>
+            Sign in with {company}
+          </a>
+        )}
+        {company && (
+          <p className="muted small">
+            Experimental: company sign-in has so far been tested only with a local stand-in provider, not yet
+            with Entra ID, Okta, Google or Keycloak.
+          </p>
+        )}
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
         <form onSubmit={submit}>
+          {company && (
+            <p className="muted small">
+              {peopleUseKeys ? "Or use an API key:" : "Wall screens: sign in with their viewer key."}
+            </p>
+          )}
           <label htmlFor="api-key">API key</label>
           <input
             id="api-key"
@@ -59,14 +101,9 @@ function Login({ onSignIn, error }: { onSignIn: (key: string) => void; error: st
             onChange={(e) => setKey(e.target.value)}
             placeholder="ss_..."
           />
-          <button className="primary" type="submit" disabled={!key.trim()}>
+          <button className={company ? undefined : "primary"} type="submit" disabled={!key.trim()}>
             Sign in
           </button>
-          {error && (
-            <p className="error" role="alert">
-              {error}
-            </p>
-          )}
           <p className="muted small">
             Keys are created by an administrator with <code>python -m apps.api.keys</code>. The key is kept only for
             this browser tab.
@@ -96,8 +133,8 @@ function TopBar({ route }: { route: Route }) {
         ))}
       </nav>
       <div className="who">
-        <span>
-          {me.user_id} · {me.role.replace("_", " ")}
+        <span title={me.display_name ? me.user_id : undefined}>
+          {me.display_name ?? me.user_id} · {me.role.replace("_", " ")}
         </span>
         <button onClick={signOut}>Sign out</button>
       </div>
@@ -125,10 +162,29 @@ function Shell() {
   );
 }
 
-export function App({ makeClient = (key: string) => new ApiClient(key) }: { makeClient?: (key: string) => ApiClient }) {
+export function App({
+  makeClient = (key: string | null) => new ApiClient(key),
+  loadAuthConfig = fetchAuthConfig,
+}: {
+  makeClient?: (key: string | null) => ApiClient;
+  loadAuthConfig?: () => Promise<AuthConfig>;
+}) {
   const [auth, setAuth] = useState<{ client: ApiClient; me: Me } | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [checking, setChecking] = useState(() => readStoredKey() !== null);
+  const [error, setError] = useState<string | null>(() => signInErrorFromHash(window.location.hash));
+  const [config, setConfig] = useState<AuthConfig | null>(null);
+  const [checking, setChecking] = useState(() => readStoredKey() !== null || readSsoFlag());
+
+  const signedIn = useCallback((client: ApiClient, me: Me) => {
+    // A revoked key or an ended session sends the person back to the sign-in page.
+    client.onUnauthorized = () => {
+      storeKey(null);
+      storeSsoFlag(false);
+      setAuth(null);
+      setError("Your sign-in has ended. Please sign in again.");
+    };
+    setAuth({ client, me });
+    setError(null);
+  }, []);
 
   const signIn = useCallback(
     async (key: string) => {
@@ -136,8 +192,8 @@ export function App({ makeClient = (key: string) => new ApiClient(key) }: { make
       try {
         const me = await client.me();
         storeKey(key);
-        setAuth({ client, me });
-        setError(null);
+        storeSsoFlag(false);
+        signedIn(client, me);
       } catch (err) {
         storeKey(null);
         setError(err instanceof ApiError && err.status === 401 ? "That API key was not accepted." : String(err));
@@ -145,18 +201,55 @@ export function App({ makeClient = (key: string) => new ApiClient(key) }: { make
         setChecking(false);
       }
     },
-    [makeClient],
+    [makeClient, signedIn],
   );
 
   const signOut = useCallback(() => {
+    const ending = auth;
     storeKey(null);
+    storeSsoFlag(false);
     setAuth(null);
-  }, []);
+    if (ending?.me.auth === "sso") {
+      ending.client.onUnauthorized = null;
+      // Ends the session on the server; the page cannot clear the HttpOnly cookie itself.
+      ending.client.signOut().catch(() => undefined);
+    }
+  }, [auth]);
 
   useEffect(() => {
+    if (signInErrorFromHash(window.location.hash)) {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
     const stored = readStoredKey();
     if (stored) void signIn(stored);
-  }, [signIn]);
+    let cancelled = false;
+    loadAuthConfig()
+      .then(async (loaded) => {
+        if (cancelled) return;
+        setConfig(loaded);
+        if (stored || !loaded.company_sign_in) return;
+        // Back from the company sign-in page, or a reload: the session cookie, if any, says who.
+        const client = makeClient(null);
+        if (!(await client.hasSession()).signed_in) throw new Error("no session");
+        const me = await client.me();
+        if (!cancelled && me.auth === "sso") {
+          storeSsoFlag(true);
+          signedIn(client, me);
+        }
+      })
+      .catch(() => {
+        // No company sign-in, or no session yet: the sign-in page stays.
+        if (!stored) storeSsoFlag(false);
+      })
+      .finally(() => {
+        if (!cancelled && !stored) setChecking(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // Runs once on load.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   return (
     <>
@@ -173,7 +266,7 @@ export function App({ makeClient = (key: string) => new ApiClient(key) }: { make
           <Shell />
         </SessionProvider>
       ) : (
-        <Login onSignIn={signIn} error={error} />
+        <Login onSignIn={signIn} error={error} config={config} />
       )}
     </>
   );

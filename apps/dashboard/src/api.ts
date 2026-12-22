@@ -6,6 +6,19 @@ export interface Me {
   user_id: string;
   role: Role;
   permissions: string[];
+  /** "key": an API key; "sso": a company sign-in session (cookie). */
+  auth?: "key" | "sso";
+  display_name?: string | null;
+  /** Company sign-in only: sent back in X-CSRF-Token on every write. */
+  csrf_token?: string;
+  session_expires_utc?: string;
+}
+
+/** What the sign-in page offers (GET /auth/config, public). */
+export interface AuthConfig {
+  company_sign_in: boolean;
+  provider_name: string | null;
+  key_signin_for_people: boolean;
 }
 
 export interface Machine {
@@ -309,23 +322,46 @@ const READ_TIMEOUT_MS = 10_000;
 
 const API_BASE: string = import.meta.env.VITE_API_BASE ?? (import.meta.env.DEV ? "/api" : "");
 
+/** Where the browser goes to sign in with the company account (the server runs the flow). */
+export const companySignInUrl = (base: string = API_BASE) => `${base}/auth/login`;
+
+export async function fetchAuthConfig(
+  base: string = API_BASE,
+  fetchImpl: typeof fetch = (...args) => fetch(...args),
+): Promise<AuthConfig> {
+  const response = await fetchImpl(`${base}/auth/config`, { signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
+  if (!response.ok) throw new ApiError(response.status, response.statusText);
+  return (await response.json()) as AuthConfig;
+}
+
+/**
+ * With an API key, every request carries it in X-API-Key. Without one (apiKey null), the
+ * browser sends the company sign-in session cookie, which the page cannot read, and every
+ * write carries the CSRF token that /me returned.
+ */
 export class ApiClient {
+  private csrfToken: string | null = null;
+  /** Called when the API answers 401 after sign-in: the key was revoked or the session ended. */
+  onUnauthorized: (() => void) | null = null;
+
   constructor(
-    private apiKey: string,
+    private apiKey: string | null,
     private base: string = API_BASE,
     private fetchImpl: typeof fetch = (...args) => fetch(...args),
   ) {}
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const headers: Record<string, string> = body === undefined ? {} : { "Content-Type": "application/json" };
+    if (this.apiKey) headers["X-API-Key"] = this.apiKey;
+    else if (method !== "GET" && this.csrfToken) headers["X-CSRF-Token"] = this.csrfToken;
     const response = await this.fetchImpl(`${this.base}${path}`, {
       method,
-      headers: {
-        "X-API-Key": this.apiKey,
-        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-      },
+      headers,
+      credentials: "same-origin",
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: method === "GET" ? AbortSignal.timeout(READ_TIMEOUT_MS) : undefined,
     });
+    if (response.status === 401) this.onUnauthorized?.();
     if (!response.ok) {
       let detail = response.statusText;
       try {
@@ -341,7 +377,15 @@ export class ApiClient {
   }
 
   health = () => this.request<Health>("GET", "/health");
-  me = () => this.request<Me>("GET", "/me");
+  me = async () => {
+    const me = await this.request<Me>("GET", "/me");
+    if (!this.apiKey) this.csrfToken = me.csrf_token ?? null;
+    return me;
+  };
+  /** Whether the browser holds a live company sign-in session (never a 401). */
+  hasSession = () => this.request<{ signed_in: boolean }>("GET", "/auth/session");
+  /** Ends a company sign-in session on the server. */
+  signOut = () => this.request<{ signed_out: boolean }>("POST", "/auth/logout");
   machines = () => this.request<Machine[]>("GET", "/machines");
   machine = (id: string) => this.request<MachineDetail>("GET", `/machines/${encodeURIComponent(id)}`);
   status = (id: string) => this.request<MachineStatus>("GET", `/machines/${encodeURIComponent(id)}/status`);

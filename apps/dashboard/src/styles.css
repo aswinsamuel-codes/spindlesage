@@ -485,3 +485,21 @@ th.num {
   font-size: 2em;
   line-height: 1.2;
 }
+
+a.button {
+  display: block;
+  text-align: center;
+  text-decoration: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin-bottom: 14px;
+}
+a.button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+a.button.primary:hover {
+  filter: brightness(1.08);
+}

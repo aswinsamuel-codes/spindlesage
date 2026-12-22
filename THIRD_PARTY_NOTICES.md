@@ -17,7 +17,7 @@ How this list was made (2026-12-22): package names and versions from `uv.lock` a
 
 ## Python packages shipped at run time
 
-Runtime packages and the optional extras (`camera`, `openai`, `opcua`), versions from `uv.lock`:
+Runtime packages and the optional extras (`camera`, `oidc`, `openai`, `opcua`), versions from `uv.lock`:
 
 | Package | Version | Licence |
 |---|---|---|
@@ -51,6 +51,7 @@ Runtime packages and the optional extras (`camera`, `openai`, `opcua`), versions
 | pycparser | 3.12 | BSD-3-Clause |
 | pydantic | 2.14.4 | MIT |
 | pydantic-core | 2.50.5 | MIT |
+| pyjwt | 2.15.1 | MIT |
 | python-dateutil | 4.0.0 | BSD-3-Clause |
 | pytz | 2026.6 | MIT |
 | scikit-learn | 1.9.1 | BSD-3-Clause |

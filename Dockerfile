@@ -39,7 +39,8 @@ WORKDIR /app
 COPY pyproject.toml uv.lock .python-version ./
 
 FROM python-build AS deps-api
-RUN uv sync --frozen --no-dev --no-install-project --extra openai
+# oidc: PyJWT for optional company sign-in; it does nothing until SPINDLESAGE_OIDC_ISSUER is set.
+RUN uv sync --frozen --no-dev --no-install-project --extra openai --extra oidc
 
 FROM python-build AS deps-camera
 RUN uv sync --frozen --no-dev --no-install-project --extra camera

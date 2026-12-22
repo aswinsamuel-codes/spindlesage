@@ -13,19 +13,22 @@ import asyncio
 import base64
 import hashlib
 import logging
+import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
-from datetime import UTC
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, Field, field_validator
 
 from apps.api.auth import ApiKeyRegistry
+from apps.api.oidc import HttpFn, OidcClient, OidcError, urllib_http
 from apps.api.security import (
     BodyLimitMiddleware,
     FailedAuthThrottle,
@@ -33,12 +36,20 @@ from apps.api.security import (
     SecurityMiddleware,
 )
 from apps.api.services import Services, build_services
+from apps.api.sessions import SAFE_METHODS, SessionStore, csrf_matches, csrf_token_for
 from apps.api.settings import Settings
 from apps.api.telegram import TelegramSender
 from core.event_engine.approvals import ApprovalError
 from core.event_engine.leaks import LeakAlertService
 from core.event_engine.notifications import Outbox
-from core.event_engine.roles import Permission, Principal
+from core.event_engine.roles import (
+    KEY_ONLY_ROLES,
+    SSO_USER_PREFIX,
+    Permission,
+    Principal,
+    RoleConflictError,
+    role_for_groups,
+)
 from core.telemetry.schema import CncTelemetryReading
 from intelligence.acoustic.analysts import (
     AcousticAnalyst,
@@ -64,6 +75,26 @@ SOUND_PROVIDERS = {"claude": "Claude", "openai": "OpenAI or compatible"}
 SOUND_PER_MINUTE = 10  # per user
 SNAPSHOT_EXPIRY_EVERY_S = 24 * 3600
 DASHBOARD_DIST = Path(__file__).resolve().parents[1] / "dashboard" / "dist"
+LOGIN_COOKIE_S = 600
+LOGIN_STARTS_PER_MINUTE = 30  # per client address; a shift behind one proxy still fits
+
+
+class _HideCallbackQuery(logging.Filter):
+    """Keep the one-time code and state of /auth/callback out of the access log."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
+            path = args[2]
+            if "/auth/callback?" in path:
+                record.args = (*args[:2], path.split("?", 1)[0] + "?[hidden]", *args[3:])
+        return True
+
+
+def _hide_callback_query_in_access_log() -> None:
+    access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _HideCallbackQuery) for f in access.filters):
+        access.addFilter(_HideCallbackQuery())
 
 
 class TelemetryBatch(BaseModel):
@@ -123,6 +154,8 @@ def create_app(
     throttle: FailedAuthThrottle | None = None,
     analysts: dict[str, AcousticAnalyst] | None = None,
     send_alert: Callable[[str], None] | None = None,
+    oidc_http: HttpFn | None = None,
+    wall_clock: Callable[[], float] = time.time,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     services = services or build_services(settings)
@@ -138,6 +171,34 @@ def create_app(
     sound_limit = RateLimit(SOUND_PER_MINUTE, 60)
     sound_ai_limit = RateLimit(settings.sound_ai_per_hour, 3600)
     alert_test_limit = RateLimit(3, 600)
+    # /auth/login is public and each call holds a sign-in slot for 10 minutes: cap it per
+    # address, so one client cannot fill every slot and lock everyone else out.
+    login_start_limit = RateLimit(LOGIN_STARTS_PER_MINUTE, 60)
+    throttle = throttle or FailedAuthThrottle()
+
+    oidc: OidcClient | None = None
+    sessions = SessionStore(services.store, settings.oidc_session_hours * 3600, wall_clock)
+    if settings.oidc_enabled:
+        oidc = OidcClient(
+            issuer=settings.oidc_issuer,
+            client_id=settings.oidc_client_id,
+            client_secret=settings.oidc_client_secret,
+            redirect_url=settings.oidc_redirect_url,
+            scopes=settings.oidc_scopes,
+            groups_claim=settings.oidc_groups_claim,
+            http=oidc_http or urllib_http,
+            clock=wall_clock,
+            allow_http_localhost=settings.oidc_allow_http_localhost,
+        )
+        _hide_callback_query_in_access_log()
+    # The dashboard sits next to /auth/callback, also behind a path prefix.
+    base_path = urlsplit(settings.oidc_redirect_url or "/auth/callback").path[
+        : -len("auth/callback")
+    ]
+    secure_cookies = urlsplit(settings.oidc_redirect_url or "https://x").scheme == "https"
+    # __Host- cookies must be Secure, Path=/ and have no Domain: no other site can set them.
+    session_cookie = ("__Host-" if secure_cookies else "") + "spindlesage_session"
+    login_cookie = ("__Host-" if secure_cookies else "") + "spindlesage_login"
 
     if unbound := keys.unbound_ingest_users():
         log.warning(
@@ -156,6 +217,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         leaks.expire_snapshots(settings.snapshot_days)
+        if oidc is not None:
+            sessions.delete_expired()  # sessions survive restarts; ended ones go here
         expiry = asyncio.create_task(expire_snapshots_daily())
         outbox.start()
         try:
@@ -180,7 +243,7 @@ def create_app(
     )
     app.state.services = services
     app.add_middleware(BodyLimitMiddleware)  # inside the next one, which adds the headers
-    app.add_middleware(SecurityMiddleware, throttle=throttle or FailedAuthThrottle())
+    app.add_middleware(SecurityMiddleware, throttle=throttle)
 
     @app.exception_handler(ApprovalError)
     async def approval_error(_: Request, exc: ApprovalError) -> JSONResponse:
@@ -193,12 +256,34 @@ def create_app(
         return JSONResponse(status_code=422, content={"detail": detail})
 
     def current_principal(
+        request: Request,
         x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
+        x_csrf_token: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
     ) -> Principal:
-        principal = keys.authenticate(x_api_key)
-        if principal is None:
-            raise HTTPException(status_code=401, detail="Missing or invalid API key")
-        return principal
+        session_token = request.cookies.get(session_cookie) if oidc else None
+        if x_api_key or not session_token:
+            principal = keys.authenticate(x_api_key)
+            if principal is None:
+                detail = "Missing or invalid API key"
+                if oidc:
+                    detail = "Sign in with your company account or an API key"
+                raise HTTPException(status_code=401, detail=detail)
+            if not settings.key_signin_for_people and principal.role not in KEY_ONLY_ROLES:
+                raise HTTPException(
+                    status_code=401,
+                    detail="API-key sign-in is off for people here; "
+                    "sign in with your company account",
+                )
+            return principal
+        # Company sign-in: the browser sent the session cookie by itself, so a write must
+        # also carry the CSRF token that only this dashboard's own script can read.
+        session = sessions.get(session_token)
+        if session is None:
+            raise HTTPException(status_code=401, detail="Your sign-in has ended; sign in again")
+        if request.method not in SAFE_METHODS and not csrf_matches(session_token, x_csrf_token):
+            raise HTTPException(status_code=403, detail="Missing or wrong CSRF token")
+        return Principal(session.user_id, session.role, auth="sso",
+                         display_name=session.display_name)  # fmt: skip
 
     def require(*any_of: Permission):
         def dependency(principal: Annotated[Principal, Depends(current_principal)]) -> Principal:
@@ -236,16 +321,158 @@ def create_app(
             "anomaly_monitor_calibration": services.monitor_calibration,
             "failure_risk_model": "loaded" if services.risk_model else "not loaded",
             "api_keys_configured": len(keys),
+            "company_sign_in": "on" if oidc else "off",
             "machine_control": "none (read-only towards machines)",
         }
 
     @app.get("/me")
-    def me(principal: Annotated[Principal, Depends(current_principal)]) -> dict:
-        return {
+    def me(request: Request, principal: Annotated[Principal, Depends(current_principal)]) -> dict:
+        out = {
             "user_id": principal.user_id,
             "role": principal.role.value,
             "permissions": sorted(p.value for p in Permission if principal.can(p)),
+            "auth": principal.auth,
+            "display_name": principal.display_name,
         }
+        if principal.auth == "sso":
+            cookie = request.cookies.get(session_cookie)
+            session = sessions.get(cookie)
+            if session is not None:
+                # Readable only by same-origin script; it goes back in X-CSRF-Token.
+                # Derived from the cookie, so it reveals nothing about the cookie itself.
+                out["csrf_token"] = csrf_token_for(cookie)
+                out["session_expires_utc"] = datetime.fromtimestamp(
+                    session.expires, UTC
+                ).isoformat()
+        return out
+
+    # -- company sign-in (OpenID Connect) -------------------------------------------------
+
+    @app.get("/auth/config")
+    def auth_config() -> dict:
+        """Public: what the sign-in page should offer. Nothing secret."""
+        return {
+            "company_sign_in": oidc is not None,
+            "provider_name": settings.oidc_provider_name if oidc else None,
+            "key_signin_for_people": settings.key_signin_for_people,
+        }
+
+    def audit_session(action: str, user_id: str, role: str, details: dict) -> None:
+        with services.store.transaction() as conn:
+            services.store.append_audit(
+                conn,
+                ts_utc=clock().isoformat(),
+                actor=user_id,
+                actor_role=role,
+                action=action,
+                subject_type="user",
+                subject_id=user_id,
+                details=details,
+            )
+
+    def back_to_dashboard(error: str | None = None) -> RedirectResponse:
+        target = f"{base_path}dashboard/" + (f"#signin-error={error}" if error else "")
+        response = RedirectResponse(target, status_code=303)
+        response.delete_cookie(login_cookie, path="/", secure=secure_cookies, httponly=True)
+        return response
+
+    if oidc is not None:
+
+        @app.get("/auth/login", include_in_schema=False)
+        def auth_login(request: Request) -> Response:
+            client = request.client.host if request.client else "unknown"
+            if not login_start_limit.allow(client):
+                return back_to_dashboard("busy")
+            try:
+                url, browser = oidc.start()
+            except OidcError as exc:
+                log.warning("Company sign-in could not start: %s", exc)
+                return back_to_dashboard("unavailable" if exc.reason != "busy" else "busy")
+            response = RedirectResponse(url, status_code=303)
+            # Lax, because the provider sends the browser back with a top-level GET.
+            response.set_cookie(
+                login_cookie, browser, max_age=LOGIN_COOKIE_S, path="/",
+                secure=secure_cookies, httponly=True, samesite="lax",
+            )  # fmt: skip
+            return response
+
+        @app.get("/auth/callback", include_in_schema=False)
+        def auth_callback(
+            request: Request,
+            code: str | None = None,
+            state: str | None = None,
+            error: str | None = None,
+        ) -> Response:
+            client = request.client.host if request.client else "unknown"
+            if error or not code or not state:
+                # The person cancelled, or the provider refused them.
+                return back_to_dashboard("cancelled" if error else "failed")
+            try:
+                identity = oidc.finish(state, code, request.cookies.get(login_cookie))
+            except OidcError as exc:
+                throttle.record_failure(client)
+                log.warning("Company sign-in failed from %s: %s", client, exc)
+                return back_to_dashboard(exc.reason)
+            # Matched on the provider's stable subject, never on a name or e-mail address.
+            user_id = keys.user_for_sso_subject(identity.subject) or (
+                SSO_USER_PREFIX + identity.subject
+            )
+            details = {
+                "issuer": settings.oidc_issuer,
+                "subject": identity.subject,
+                "name": identity.name,
+                "email": identity.email,
+                "linked_key_user": not user_id.startswith(SSO_USER_PREFIX),
+            }
+            try:
+                role, matched = role_for_groups(identity.groups, settings.oidc_role_groups)
+            except RoleConflictError:
+                role, matched, reason = None, (), "role_conflict"
+            else:
+                reason = "no_access"
+            if role is None:
+                throttle.record_failure(client)
+                log.warning("Company sign-in refused for %s: %s", user_id, reason)
+                audit_session("session.sign_in_refused", user_id, "none",
+                              details | {"reason": reason})  # fmt: skip
+                return back_to_dashboard(reason)
+            token, session = sessions.create(user_id, role, identity.subject, identity.name)
+            audit_session(
+                "session.signed_in", user_id, role.value,
+                details | {"groups_matched": list(matched),
+                           "expires_utc": datetime.fromtimestamp(session.expires, UTC)
+                           .isoformat()},
+            )  # fmt: skip
+            response = back_to_dashboard()
+            # Strict: no other site can make the browser send it.
+            response.set_cookie(
+                session_cookie, token, max_age=int(sessions.lifetime_s), path="/",
+                secure=secure_cookies, httponly=True, samesite="strict",
+            )  # fmt: skip
+            return response
+
+        @app.get("/auth/session")
+        def auth_session(request: Request) -> dict:
+            """Whether this browser has a live session. Never 401, so opening the sign-in
+            page does not count as a failed sign-in."""
+            return {"signed_in": sessions.get(request.cookies.get(session_cookie)) is not None}
+
+        @app.post("/auth/logout")
+        def auth_logout(
+            request: Request,
+            x_csrf_token: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
+        ) -> Response:
+            token = request.cookies.get(session_cookie)
+            session = sessions.get(token)
+            if session is not None:
+                if not csrf_matches(token, x_csrf_token):
+                    raise HTTPException(status_code=403, detail="Missing or wrong CSRF token")
+                sessions.end(token)
+                audit_session("session.signed_out", session.user_id, session.role.value,
+                              {"subject": session.subject})  # fmt: skip
+            response = JSONResponse({"signed_out": True})
+            response.delete_cookie(session_cookie, path="/", secure=secure_cookies, httponly=True)
+            return response
 
     # -- machines and telemetry --------------------------------------------------
 

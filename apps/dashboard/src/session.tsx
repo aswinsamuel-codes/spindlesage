@@ -31,6 +31,45 @@ export function storeKey(key: string | null): void {
   }
 }
 
+// Set while this tab uses a company sign-in, so a reload waits for the session check
+// instead of flashing the sign-in page. It holds no secret: the session is an HttpOnly cookie.
+const SSO_FLAG = "spindlesage.companySignIn";
+
+export function readSsoFlag(): boolean {
+  try {
+    return sessionStorage.getItem(SSO_FLAG) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function storeSsoFlag(on: boolean): void {
+  try {
+    if (on) sessionStorage.setItem(SSO_FLAG, "1");
+    else sessionStorage.removeItem(SSO_FLAG);
+  } catch {
+    // Storage unavailable; a reload just shows the sign-in page for a moment.
+  }
+}
+
+const SIGNIN_ERRORS: Record<string, string> = {
+  no_access: "Your company account is not in a SpindleSage group. Ask your administrator for access.",
+  role_conflict:
+    "Your company groups give you admin and another SpindleSage role, which one person may not hold together. Ask your administrator to fix your groups.",
+  cancelled: "Sign-in was cancelled.",
+  expired: "The sign-in took too long or was started in another browser. Please try again.",
+  unavailable: "The company sign-in service could not be reached. Try again in a moment.",
+  busy: "Too many sign-ins at once. Try again in a moment.",
+  failed: "Company sign-in failed. Try again, or ask your administrator.",
+};
+
+/** The message for a "#signin-error=<code>" the server sent back, or null. */
+export function signInErrorFromHash(hash: string): string | null {
+  const match = /^#signin-error=([a-z_]+)$/.exec(hash);
+  if (!match) return null;
+  return SIGNIN_ERRORS[match[1]] ?? SIGNIN_ERRORS.failed;
+}
+
 export function SessionProvider({
   client,
   me,

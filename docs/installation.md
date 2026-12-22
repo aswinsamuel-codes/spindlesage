@@ -160,6 +160,17 @@ In Windows PowerShell: `$env:SPINDLESAGE_SNAPSHOT_DAYS = "30"`. With Docker they
 | `SPINDLESAGE_TELEGRAM_BOT_TOKEN` | none (off) | Phone alerts. **A secret.** Set it together with the chat ID, or neither ([telegram.md](telegram.md)) |
 | `SPINDLESAGE_TELEGRAM_CHAT_ID` | none (off) | The number of the Telegram chat that receives phone alerts |
 | `SPINDLESAGE_ALERT_REPEAT_MIN` | `5` | Minutes between leak emergency reminders in the first hour, 1 to 60. After the first hour, every 30 minutes (or this value, if larger) |
+| `SPINDLESAGE_OIDC_ISSUER` | none (off) | Company sign-in for people. The identity provider's issuer URL, exactly as it publishes it. Needs the `oidc` extra. See [Company sign-in](#company-sign-in-optional) |
+| `SPINDLESAGE_OIDC_CLIENT_ID` | none | The app registration's client ID |
+| `SPINDLESAGE_OIDC_CLIENT_SECRET` | none | **A secret.** The app registration's client secret. Stays on the server |
+| `SPINDLESAGE_OIDC_REDIRECT_URL` | none | Public URL of this server's `/auth/callback`, registered at the provider. `https` (plain `http` only for `localhost`, with `SPINDLESAGE_OIDC_ALLOW_HTTP_LOCALHOST=1`) |
+| `SPINDLESAGE_OIDC_ROLE_GROUPS` | none | `group=role` pairs, comma separated. Roles `viewer`, `technician`, `maintenance_lead`, `admin`. **No matching group means no access** |
+| `SPINDLESAGE_OIDC_GROUPS_CLAIM` | `groups` | The ID-token claim that holds the groups. `email` maps single people (Google Workspace) |
+| `SPINDLESAGE_OIDC_SCOPES` | `openid profile email` | Scopes asked for. Must include `openid` |
+| `SPINDLESAGE_OIDC_PROVIDER_NAME` | `company account` | Button text: "Sign in with …" |
+| `SPINDLESAGE_OIDC_SESSION_HOURS` | `8` | How long a sign-in lasts before people sign in again, at most 168 |
+| `SPINDLESAGE_OIDC_ALLOW_HTTP_LOCALHOST` | `0` | `1` allows plain-`http` issuer and callback URLs on `localhost`, for testing with a local provider only. Session cookies are then not `Secure`. Never on a real site |
+| `SPINDLESAGE_KEY_SIGNIN_FOR_PEOPLE` | `1` | `0` turns off API-key sign-in for people: only `ingest` (machines, cameras) and `viewer` (wall screens) keys still work. Needs company sign-in |
 | `ANTHROPIC_API_KEY` | none | **A secret.** For the Claude engine and Claude sound checks. Paid |
 | `OPENAI_API_KEY` | none | **A secret.** For OpenAI sound checks. Paid. Needs `uv sync --extra openai` (the default `uv sync` includes it) |
 | `SPINDLESAGE_OPENAI_MODEL` | none | The OpenAI model for sound checks. Must accept images and JSON schemas |
@@ -176,6 +187,31 @@ In Windows PowerShell: `$env:SPINDLESAGE_SNAPSHOT_DAYS = "30"`. With Docker they
 | `SPINDLESAGE_MQTT_USERNAME`, `SPINDLESAGE_MQTT_PASSWORD` | none | MQTT broker sign-in ([integrations.md](integrations.md)) |
 
 Never put secrets in files you share, in tickets or in chat. Never commit `.env`.
+
+## Company sign-in (optional)
+
+> **Experimental.** Company sign-in has so far been tested only against a local stand-in identity provider, not yet against a real Entra ID, Okta, Google or Keycloak tenant. Try it with a test group first and keep an admin API key until it works on your site.
+
+By default everyone signs in with an API key. A factory with an identity provider (Microsoft Entra ID, Okta, Google Workspace, Keycloak or any other OpenID Connect provider) can let **people** sign in to the dashboard with their company account instead. Machines, gateways and camera watchers keep their `ingest` keys, and wall screens keep a `viewer` key. It is free: no paid service. It needs one optional, free package set, the `oidc` extra (PyJWT with `cryptography`, MIT and Apache-2.0/BSD): `uv sync --extra oidc` (the default `uv sync` and the Docker `api` image already include it). Without it, SpindleSage runs as before, and turning company sign-in on stops the API at start with a message saying to install the extra.
+
+How it works: the server runs the authorization-code flow with PKCE. The browser only ever holds a session cookie (Secure, HttpOnly, SameSite=Strict); the client secret, codes and tokens stay on the server and are never logged. Writes made with the cookie also need the page's CSRF token. A sign-in lasts `SPINDLESAGE_OIDC_SESSION_HOURS`; **Sign out** ends it at once. Sessions are kept in the database (table `oidc_sessions`, only a SHA-256 hash of each session token), so they survive a restart; ended sessions are deleted at start and whenever someone signs in. SpindleSage stores no passwords.
+
+1. **Register an app** at the provider: a web application with a client secret, and the redirect URI `https://<your server>/auth/callback`. The dashboard must be reached over `https` at that address (put a TLS reverse proxy in front of the API): the session cookie is then `Secure` and `__Host-`. Plain `http` works only for `localhost` and only with `SPINDLESAGE_OIDC_ALLOW_HTTP_LOCALHOST=1`, for testing.
+   - **Entra ID**: issuer `https://login.microsoftonline.com/<tenant id>/v2.0` (one tenant, never `common`). Under *Token configuration* add the *groups* claim; the token then holds group **object IDs**, so map those IDs. If people are in more than 200 groups the token lists none: assign only the SpindleSage groups to the app.
+   - **Okta**: issuer `https://<your org>.okta.com/oauth2/default` (or your authorization server). Add a *groups* claim to the ID token, with a filter for the SpindleSage groups.
+   - **Keycloak**: issuer `https://<host>/realms/<realm>`. Add a *Group Membership* mapper to the client, with *Full group path* off.
+   - **Google Workspace**: issuer `https://accounts.google.com`. Google puts no groups in ID tokens, so set `SPINDLESAGE_OIDC_GROUPS_CLAIM=email` and map each person's address (only verified addresses count), or put Keycloak in between to use groups. Set the OAuth consent screen to *Internal* so only your Workspace can sign in.
+2. **Map groups to roles** in `SPINDLESAGE_OIDC_ROLE_GROUPS`, for example `SpindleSage-Leads=maintenance_lead,SpindleSage-Techs=technician,SpindleSage-Viewers=viewer`. Someone in several groups gets the highest of viewer, technician, maintenance lead. Someone whose groups map to `admin` *and* another role is refused, because an admin must not approve maintenance. Someone in no listed group gets no access. Group changes take effect at the next sign-in.
+3. **Set the variables** from the table above and restart the API. The sign-in page now shows **Sign in with company account**. `/health` reports `"company_sign_in": "on"`.
+4. **Optional: turn off key sign-in for people** with `SPINDLESAGE_KEY_SIGNIN_FOR_PEOPLE=0`, once everyone can sign in through the company. `technician`, `maintenance_lead` and `admin` keys then stop working; `ingest` and `viewer` keys keep working.
+
+**Identity and the four-eyes rule.** A company sign-in is the user `sso:<subject>`, where the subject is the provider's stable `sub` claim, never a name or e-mail address, and the audit trail records each sign-in with the person's name and e-mail. Someone who also has a person's API key should link the two, so that SpindleSage sees one person and they cannot approve their own request by switching sign-in:
+
+```bash
+uv run python -m apps.api.keys link --user alice --sso-subject <alice's sub>
+```
+
+Alice then signs in through the company as `alice`, keeping her history. Her subject is in the `session.signed_in` audit record of her first sign-in. Changing the issuer changes every subject, so people would become new users.
 
 ## Reproduce the experiments
 

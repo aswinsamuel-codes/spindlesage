@@ -117,6 +117,19 @@ CREATE TABLE IF NOT EXISTS audit_events (
     prev_hash TEXT NOT NULL,
     hash TEXT NOT NULL
 );
+
+-- Company sign-in sessions (0.2, additive). Only the SHA-256 of the browser's session token is
+-- stored, never the token itself. Empty unless company sign-in is on.
+CREATE TABLE IF NOT EXISTS oidc_sessions (
+    token_sha256 TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    display_name TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_oidc_sessions_expiry ON oidc_sessions (expires_at);
 """
 
 # Added to leak_alerts after its first version; NULL in rows from before that.
